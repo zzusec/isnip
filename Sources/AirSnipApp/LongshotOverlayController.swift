@@ -36,6 +36,7 @@ public final class LongshotSessionController: ObservableObject {
     private let initialFallbackCrop: PixelBufferRGBA
     private var config: AirSnipConfig
     private let autoStartRequested: Bool
+    private let captureFrame: (Set<Int>) async -> PixelBufferRGBA?
 
     private var canvas: LongshotCanvas?
     private var borderWindow: NSPanel?
@@ -46,11 +47,17 @@ public final class LongshotSessionController: ObservableObject {
     private var localKeyMonitor: Any?
     private var globalScrollMonitor: Any?
     private var isFinalizing: Bool = false
+    private(set) var isStopped = false
+    private var finalCaptureTask: Task<Void, Never>?
+    private var exportDeadlineTask: Task<Void, Never>?
+    private var pendingExport: ((CGImage) -> Void)?
 
     private var pendingInitialDelayMs: UInt64 = 0
     private var pendingInitialWarp: Bool = false
-    private var pendingSettleRecapture: Bool = false
+    private(set) var pendingSettleRecapture: Bool = false
     private var consecutiveStillCount: Int = 0
+    private var stillSince: TimeInterval?
+    private var consecutiveFailureCount = 0
     private var adaptiveScale: Double = 1.0
     private var goodStepStreak: Int = 0
 
@@ -66,7 +73,8 @@ public final class LongshotSessionController: ObservableObject {
         viewportTopDown: ASRect,
         initialCrop: PixelBufferRGBA,
         config: AirSnipConfig,
-        autoStartScroll: Bool = false
+        autoStartScroll: Bool = false,
+        captureFrame: ((Set<Int>) async -> PixelBufferRGBA?)? = nil
     ) {
         self.screen = screen
         self.viewportTopDown = viewportTopDown
@@ -75,6 +83,11 @@ public final class LongshotSessionController: ObservableObject {
         self.config = config
         self.scrollSpeed = config.longshotScrollSpeed
         self.autoStartRequested = autoStartScroll
+        self.captureFrame = captureFrame ?? { ids in
+            await ScreenCaptureService.captureDisplayRegion(
+                screen: screen, localTopDownRect: viewportTopDown, excludingWindowNumbers: ids
+            )
+        }
         self.pixelWidth = initialCrop.width
         self.pixelHeight = initialCrop.height
 
@@ -90,6 +103,7 @@ public final class LongshotSessionController: ObservableObject {
     }
 
     public func start() {
+        guard !isStopped, captureLoopTask == nil else { return }
         setupWindows()
         installKeyMonitors()
         if autoStartRequested {
@@ -105,19 +119,28 @@ public final class LongshotSessionController: ObservableObject {
     }
 
     public func stopAndCleanup() {
+        guard !isStopped else { return }
+        isStopped = true
         isAutoScrolling = false
+        pendingInitialWarp = false
+        pendingInitialDelayMs = 0
+        pendingSettleRecapture = false
         captureLoopTask?.cancel()
         captureLoopTask = nil
         GlobalHotkeyManager.shared?.unregisterTransientHotKeys()
         if let g = globalKeyMonitor { NSEvent.removeMonitor(g); globalKeyMonitor = nil }
         if let l = localKeyMonitor { NSEvent.removeMonitor(l); localKeyMonitor = nil }
         if let s = globalScrollMonitor { NSEvent.removeMonitor(s); globalScrollMonitor = nil }
-        borderWindow?.orderOut(nil)
-        previewWindow?.orderOut(nil)
-        controlWindow?.orderOut(nil)
+        for window in [borderWindow, previewWindow, controlWindow].compactMap({ $0 }) {
+            window.ignoresMouseEvents = true
+            window.isReleasedWhenClosed = false
+            window.close()
+            window.contentView = nil
+        }
         borderWindow = nil
         previewWindow = nil
         controlWindow = nil
+        NSCursor.arrow.set()
     }
 
     public func toggleAutoScroll() {
@@ -129,6 +152,7 @@ public final class LongshotSessionController: ObservableObject {
     }
 
     public func beginAutoScrolling(initialDelayMs: UInt64 = 90) {
+        guard !isStopped, !isFinalizing else { return }
         guard AccessibilityService.hasPermission() else {
             needsAccessibilityAuth = true
             isAutoScrolling = false
@@ -139,9 +163,10 @@ public final class LongshotSessionController: ObservableObject {
         needsAccessibilityAuth = false
         reachedBottom = false
         consecutiveStillCount = 0
+        stillSince = nil
+        consecutiveFailureCount = 0
         adaptiveScale = 1.0
         goodStepStreak = 0
-        pendingSettleRecapture = false
         pendingInitialDelayMs = initialDelayMs
         pendingInitialWarp = true
         isAutoScrolling = true
@@ -299,7 +324,7 @@ public final class LongshotSessionController: ObservableObject {
             (111, kVK_ANSI_Z, UInt32(cmdKey)),
         ]
         let registeredIDs = GlobalHotkeyManager.shared?.registerTransientHotKeys(carbonSpecs) { [weak self] id in
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             switch id {
             case 101: self.toggleAutoScroll()
             case 102, 104, 107: self.finishAndSave(forceDialog: false)
@@ -312,7 +337,7 @@ public final class LongshotSessionController: ObservableObject {
         } ?? []
 
         let handleKey: (NSEvent, Bool) -> Bool = { [weak self] ev, fromGlobalMonitor in
-            guard let self else { return false }
+            guard let self, !self.isStopped else { return false }
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
             let anyMod = cmdOrCtrl || flags.contains(.option) || flags.contains(.shift)
@@ -390,7 +415,7 @@ public final class LongshotSessionController: ObservableObject {
 
         captureLoopTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self else { break }
+                guard let self, !self.isStopped else { break }
 
                 if self.needsAccessibilityAuth && AccessibilityService.hasPermission() {
                     self.needsAccessibilityAuth = false
@@ -426,19 +451,14 @@ public final class LongshotSessionController: ObservableObject {
                         continue
                     }
 
-                    // If the previous 1-screen jump was still painting/settling, re-capture once after 110ms BEFORE scrolling again
-                    // so we never double-jump past `prevFrame` and lose overlap!
+                    // Retry the same viewport until it aligns; another scroll would destroy the overlap.
                     if self.pendingSettleRecapture {
-                        self.pendingSettleRecapture = false
-                        try? await Task.sleep(nanoseconds: 110_000_000)
+                        try? await Task.sleep(nanoseconds: 250_000_000)
                         guard !Task.isCancelled, self.isAutoScrolling else { continue }
-                        if let retryFrame = await ScreenCaptureService.captureDisplayRegion(
-                            screen: targetScreen,
-                            localTopDownRect: targetRect,
-                            excludingWindowNumbers: ownWinIDs
-                        ) {
-                            self.handleAutoScrollFrame(retryFrame, screen: targetScreen, viewport: targetRect, wasSettleRetry: true)
-                        }
+                        let retryFrame = await self.captureFrame(ownWinIDs)
+                        guard !Task.isCancelled, !self.isStopped else { break }
+                        guard self.isAutoScrolling else { continue }
+                        self.handleAutoScrollFrame(retryFrame, wasSettleRetry: true)
                         continue
                     }
 
@@ -486,35 +506,30 @@ public final class LongshotSessionController: ObservableObject {
                     try? await Task.sleep(nanoseconds: self.scrollSpeed.settleMilliseconds * 1_000_000)
                     guard !Task.isCancelled, self.isAutoScrolling else { continue }
 
-                    guard let frame = await ScreenCaptureService.captureDisplayRegion(
-                        screen: targetScreen,
-                        localTopDownRect: targetRect,
-                        excludingWindowNumbers: ownWinIDs
-                    ) else {
-                        continue
-                    }
-                    self.handleAutoScrollFrame(frame, screen: targetScreen, viewport: targetRect, wasSettleRetry: false)
+                    let frame = await self.captureFrame(ownWinIDs)
+                    guard !Task.isCancelled, !self.isStopped else { break }
+                    guard self.isAutoScrolling else { continue }
+                    self.handleAutoScrollFrame(frame, wasSettleRetry: false)
                 } else {
                     try? await Task.sleep(nanoseconds: 115_000_000)
                     guard !Task.isCancelled, !self.isAutoScrolling else { continue }
-                    guard let frame = await ScreenCaptureService.captureDisplayRegion(
-                        screen: targetScreen,
-                        localTopDownRect: targetRect,
-                        excludingWindowNumbers: ownWinIDs
-                    ) else {
-                        continue
-                    }
+                    let frame = await self.captureFrame(ownWinIDs)
+                    guard !Task.isCancelled, !self.isStopped else { break }
+                    guard !self.isAutoScrolling, let frame else { continue }
                     _ = self.processFrame(frame, fromAutoScroll: false)
                 }
             }
         }
     }
 
-    private func handleAutoScrollFrame(_ frame: PixelBufferRGBA, screen: NSScreen, viewport: ASRect, wasSettleRetry: Bool) {
-        let step = processFrame(frame, fromAutoScroll: true)
+    func handleAutoScrollFrame(_ frame: PixelBufferRGBA?, wasSettleRetry: Bool) {
+        guard !isStopped else { return }
+        let step = frame.map { processFrame($0, fromAutoScroll: true) } ?? .failed
         switch step {
         case .appended:
             consecutiveStillCount = 0
+            stillSince = nil
+            consecutiveFailureCount = 0
             reachedBottom = false
             pendingSettleRecapture = false
             goodStepStreak += 1
@@ -525,27 +540,33 @@ public final class LongshotSessionController: ObservableObject {
 
         case .still:
             consecutiveStillCount += 1
-            pendingSettleRecapture = false
-            if segmentCount == 0 && consecutiveStillCount == 1 {
-                AccessibilityService.moveCursorIntoViewportIfNeeded(
-                    screen: screen,
-                    viewportTopDown: viewport,
-                    avoidAppKitRect: controlWindow?.frame
-                )
-            }
-            let stopThreshold = segmentCount > 0 ? 3 : 4
-            if consecutiveStillCount >= stopThreshold {
+            consecutiveFailureCount = 0
+            let now = ProcessInfo.processInfo.systemUptime
+            if stillSince == nil { stillSince = now }
+            pendingSettleRecapture = !wasSettleRetry
+            // A stale compositor frame or a short lazy-load pause is not proof of the bottom.
+            if consecutiveStillCount >= 6, now - (stillSince ?? now) >= 1.5 {
                 isAutoScrolling = false
+                pendingSettleRecapture = false
                 reachedBottom = segmentCount > 0
-                statusHint = L10n.tr("已到底", "Reached bottom", in: config.language)
+                statusHint = reachedBottom
+                    ? L10n.tr("已到底", "Reached bottom", in: config.language)
+                    : L10n.tr("未检测到滚动，请将鼠标移到页面内容区", "No scrolling detected; move the pointer into the page", in: config.language)
             }
 
         case .failed:
             goodStepStreak = 0
-            if !wasSettleRetry {
-                pendingSettleRecapture = true
-            } else {
-                adaptiveScale = max(0.45, adaptiveScale * 0.65)
+            consecutiveStillCount = 0
+            stillSince = nil
+            consecutiveFailureCount += 1
+            pendingSettleRecapture = true
+            adaptiveScale = max(0.45, adaptiveScale * 0.65)
+            statusHint = L10n.tr("等待页面稳定", "Waiting for the page to settle", in: config.language)
+            if consecutiveFailureCount >= 8 {
+                pauseAutoScrolling(customHint: L10n.tr(
+                    "拼接已暂停，请缓慢回滚后继续",
+                    "Stitching paused; scroll back slowly to restore overlap", in: config.language
+                ))
             }
 
         case .limitReached:
@@ -560,24 +581,24 @@ public final class LongshotSessionController: ObservableObject {
         guard let canvas else { return .still }
         let step = canvas.push(frame)
         switch step {
-        case .appended:
+        case .appended, .limitReached:
+            pendingSettleRecapture = false
             pixelHeight = canvas.totalHeight
             segmentCount = canvas.segmentCount
             canUndo = canvas.canUndo
             reachedBottom = false
             if !fromAutoScroll {
-                statusHint = ""
+                statusHint = step == .limitReached
+                    ? L10n.tr("已达上限", "Height limit reached", in: config.language) : ""
             }
             thumbnailImage = canvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
         case .still:
+            if !fromAutoScroll { pendingSettleRecapture = false }
             break
         case .failed:
+            pendingSettleRecapture = true
             if !fromAutoScroll {
                 statusHint = L10n.tr("滚动过快", "Scrolling too fast", in: config.language)
-            }
-        case .limitReached:
-            if !fromAutoScroll {
-                statusHint = L10n.tr("已达上限", "Height limit reached", in: config.language)
             }
         }
         return step
@@ -616,8 +637,6 @@ public final class LongshotSessionController: ObservableObject {
         isFinalizing = true
         let hadLiveWindows = (borderWindow != nil || controlWindow != nil)
         let ownIDs = currentOwnWindowIDs()
-        let targetScreen = screen
-        let targetRect = viewportTopDown
 
         // Hide UI & unregister transient Carbon hotkeys in 0ms for instant user feedback
         stopAndCleanup()
@@ -631,21 +650,36 @@ public final class LongshotSessionController: ObservableObject {
             return
         }
 
-        // Capture one final settled live frame so any content scrolled/loaded right before pressing Enter is included
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let finalFrame = await ScreenCaptureService.captureDisplayRegion(
-                screen: targetScreen,
-                localTopDownRect: targetRect,
-                excludingWindowNumbers: ownIDs
-            ) {
-                _ = self.processFrame(finalFrame, fromAutoScroll: false)
-            }
-            if let cg = self.exportCurrentCanvasCGImage() {
-                completion(cg)
-            } else {
-                self.onCancel?()
-            }
+        // ScreenCaptureKit may not return promptly. Release the session using the accepted canvas
+        // after a bounded wait, and ignore any late capture instead of exporting twice.
+        pendingExport = completion
+        let capture = captureFrame
+        finalCaptureTask = Task { @MainActor [weak self] in
+            let frame = await capture(ownIDs)
+            guard !Task.isCancelled else { return }
+            self?.completeExport(finalFrame: frame)
+        }
+        exportDeadlineTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.completeExport(finalFrame: nil)
+        }
+    }
+
+    private func completeExport(finalFrame: PixelBufferRGBA?) {
+        guard let completion = pendingExport else { return }
+        pendingExport = nil
+        finalCaptureTask?.cancel()
+        exportDeadlineTask?.cancel()
+        finalCaptureTask = nil
+        exportDeadlineTask = nil
+        if let finalFrame {
+            _ = processFrame(finalFrame, fromAutoScroll: false)
+        }
+        if let cg = exportCurrentCanvasCGImage() {
+            completion(cg)
+        } else {
+            onCancel?()
         }
     }
 

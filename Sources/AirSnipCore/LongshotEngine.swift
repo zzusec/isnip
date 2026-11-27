@@ -1139,6 +1139,7 @@ public final class LongshotCanvas {
     private var topRowCount: Int = 0
     private var bottomRowsData: [UInt8] = []
     private var bottomRowCount: Int = 0
+    private var viewportOffset = 0
 
     private var segments: [(prepended: Bool, rows: Int, prevFooter: [UInt8]?)] = []
 
@@ -1146,7 +1147,7 @@ public final class LongshotCanvas {
         self.width = width
         self.frameHeight = frameHeight
         self.params = params
-        self.maxHeight = maxHeight
+        self.maxHeight = max(frameHeight, maxHeight)
     }
 
     public var contentHeight: Int { topRowCount + bottomRowCount }
@@ -1163,6 +1164,16 @@ public final class LongshotCanvas {
 
     public func seed(_ frame: PixelBufferRGBA) {
         precondition(frame.width == width && frame.height == frameHeight)
+        headerBytes = []
+        footerBytes = []
+        headerHeight = 0
+        footerHeight = 0
+        topRowsData = []
+        bottomRowsData = []
+        topRowCount = 0
+        bottomRowCount = 0
+        viewportOffset = 0
+        segments = []
         let sig = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
         firstFrame = frame.rgba
         firstSignatures = sig
@@ -1314,8 +1325,10 @@ public final class LongshotCanvas {
 
     private func applyMatch(_ match: LongshotMatch, rgba: [UInt8], nextSig: RowSignatures) -> LongshotStepResult {
         let stride = width * 4
+        let bodyHeight = frameHeight - headerHeight - footerHeight
+        let nextOffset = viewportOffset + match.offset
 
-        if match.overlapRefreshRows > 0 && match.offset >= 0 {
+        if match.overlapRefreshRows > 0 && match.offset >= 0 && viewportOffset + bodyHeight == bottomRowCount {
             let refreshRows = min(match.overlapRefreshRows, bottomRowCount)
             let refreshSrcEnd = match.startRow
             let refreshSrcStart = refreshSrcEnd - refreshRows
@@ -1337,20 +1350,30 @@ public final class LongshotCanvas {
             prevSignatures = nextSig
             return .still
         }
-        let rows = match.endRow - match.startRow
-        if rows <= 0 {
+        let prepended = match.offset < 0
+        let newRows = prepended
+            ? max(0, -topRowCount - nextOffset)
+            : max(0, nextOffset + bodyHeight - bottomRowCount)
+        // A reversal may revisit existing rows; after undo, the next frame must also fill
+        // the removed rows. Never splice across a gap larger than the available viewport.
+        guard newRows <= bodyHeight else { return .failed }
+        viewportOffset = nextOffset
+        if newRows == 0 {
             prevFrame = rgba
             prevSignatures = nextSig
             return .still
         }
-        if headerHeight + contentHeight + footerHeight + rows > maxHeight {
+        let rows = min(newRows, max(0, maxHeight - totalHeight))
+        if rows == 0 {
             prevFrame = rgba
             prevSignatures = nextSig
             return .limitReached
         }
 
-        var sliceBytes = Array(rgba[(match.startRow * stride)..<(match.endRow * stride)])
-        let prepended = match.offset < 0
+        let startRow = prepended
+            ? headerHeight + newRows - rows
+            : frameHeight - footerHeight - newRows
+        var sliceBytes = Array(rgba[(startRow * stride)..<((startRow + rows) * stride)])
         var savedPrevFooter: [UInt8]? = nil
         if prepended {
             sliceBytes.append(contentsOf: topRowsData)
@@ -1381,7 +1404,7 @@ public final class LongshotCanvas {
         segments.append((prepended: prepended, rows: rows, prevFooter: savedPrevFooter))
         prevFrame = rgba
         prevSignatures = nextSig
-        return .appended(offset: match.offset, rows: rows)
+        return totalHeight >= maxHeight ? .limitReached : .appended(offset: match.offset, rows: rows)
     }
 
     private func applySidebarExtrusionIfNeeded(to buffer: inout [UInt8], rowCount: Int) {

@@ -8,6 +8,137 @@ import AirSnipCore
 
 public enum SmokeTestRunner {
     @MainActor
+    static func runCaptureStabilityChecks() -> Bool {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        guard let screen = NSScreen.main,
+              let context = CGContext(data: nil, width: 240, height: 60, bitsPerComponent: 8,
+                                      bytesPerRow: 960, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        for i in 0..<10_000 {
+            autoreleasepool {
+                (String(format: "#%06X", i) as NSString).draw(
+                    at: .zero, withAttributes: [.font: OverlayCanvasView.magnifierFont, .foregroundColor: NSColor.white]
+                )
+                ("C" as NSString).draw(
+                    at: NSPoint(x: 120, y: 0),
+                    withAttributes: [.font: OverlayCanvasView.magnifierKeycapFont, .foregroundColor: NSColor.white]
+                )
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        print("[stability] PASS: 放大镜字体重复绘制 20,000 次")
+
+        func waitUntil(_ ready: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(4)
+            while !ready() && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            return ready()
+        }
+        let width = 64, height = 60
+        func frame(_ offset: Int) -> PixelBufferRGBA {
+            var bytes = [UInt8](repeating: 255, count: width * height * 4)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let index = (y * width + x) * 4
+                    bytes[index] = UInt8(((y + offset) * 3) & 255)
+                    bytes[index + 1] = UInt8((x * 7 + y + offset) & 255)
+                    bytes[index + 2] = UInt8(((y + offset) * 13) & 255)
+                }
+            }
+            return PixelBufferRGBA(width: width, height: height, rgba: bytes)
+        }
+        let initial = frame(0), shifted = frame(12)
+        let viewport = ASRect(x: 100, y: 100, width: 200, height: 150)
+        let session = LongshotSessionController(screen: screen, viewportTopDown: viewport,
+                                               initialCrop: initial, config: AirSnipConfig())
+        session.handleAutoScrollFrame(nil, wasSettleRetry: false)
+        session.handleAutoScrollFrame(nil, wasSettleRetry: true)
+        guard session.pendingSettleRecapture else {
+            fputs("FAIL: Failed frame allows another scroll before overlap is restored\n", stderr)
+            return false
+        }
+        session.handleAutoScrollFrame(shifted, wasSettleRetry: true)
+        guard session.pixelHeight == 72, !session.pendingSettleRecapture else { return false }
+        for i in 0..<6 {
+            session.handleAutoScrollFrame(shifted, wasSettleRetry: i % 2 == 1)
+        }
+        guard !session.reachedBottom else {
+            fputs("FAIL: Brief unchanged frames were mistaken for the page bottom\n", stderr)
+            return false
+        }
+        session.cancel()
+
+        // Hold a live capture across Save/Cancel, then return it after cleanup.
+        // The fake capture never accesses the screen or emits synthetic input.
+        for action in ["save", "timeout", "cancel"] {
+            var pendingFrames: [CheckedContinuation<PixelBufferRGBA?, Never>] = []
+            var requestCount = 0, outputCount = 0, cancelCount = 0
+            var exportedHeight = 0
+            let existingWindows = Set(app.windows.map(\.windowNumber))
+            let live = LongshotSessionController(
+                screen: screen, viewportTopDown: viewport, initialCrop: initial, config: AirSnipConfig(),
+                captureFrame: { _ in
+                    requestCount += 1
+                    return await withCheckedContinuation { pendingFrames.append($0) }
+                }
+            )
+            defer {
+                live.stopAndCleanup()
+                for continuation in pendingFrames { continuation.resume(returning: nil) }
+            }
+            live.onFinishSave = { image, _, _ in
+                outputCount += 1
+                exportedHeight = image.height
+            }
+            live.onCancel = { cancelCount += 1 }
+            live.start()
+            guard waitUntil({ requestCount == 1 }) else { return false }
+            let sessionWindows = app.windows.filter { !existingWindows.contains($0.windowNumber) && $0.isVisible }
+            guard !sessionWindows.isEmpty else { return false }
+            if action == "cancel" {
+                live.cancel()
+            } else {
+                live.finishAndSave()
+                live.finishAndSave() // Duplicate clicks must export exactly once.
+            }
+            guard live.isStopped, sessionWindows.allSatisfy({ !$0.isVisible && $0.ignoresMouseEvents }) else {
+                fputs("FAIL: Finishing longshot left an input-capturing window behind\n", stderr)
+                return false
+            }
+            pendingFrames.removeFirst().resume(returning: shifted)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            guard live.pixelHeight == height else {
+                fputs("FAIL: A cancelled live capture mutated the finished canvas\n", stderr)
+                return false
+            }
+            if action != "cancel" {
+                guard waitUntil({ requestCount == 2 }) else { return false }
+                if action == "save" {
+                    pendingFrames.removeFirst().resume(returning: shifted)
+                    guard waitUntil({ outputCount == 1 }), exportedHeight == 72 else { return false }
+                } else {
+                    guard waitUntil({ outputCount == 1 }), exportedHeight == height else {
+                        fputs("FAIL: An unresponsive final capture blocked Save\n", stderr)
+                        return false
+                    }
+                    pendingFrames.removeFirst().resume(returning: shifted)
+                }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            live.toggleAutoScroll()
+            guard !live.isAutoScrolling, requestCount == (action == "cancel" ? 1 : 2),
+                  outputCount == (action == "cancel" ? 0 : 1),
+                  cancelCount == (action == "cancel" ? 1 : 0) else { return false }
+        }
+        print("[stability] PASS: 慢加载重试、触底延迟确认、保存/取消清理、迟到抓帧与保存超时")
+        return true
+    }
+
+    @MainActor
     public static func runWindowCaptureChecks() -> Bool {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -989,6 +1120,10 @@ public enum SmokeTestRunner {
                 return false
             }
 
+            guard MainActor.assumeIsolated({ runCaptureStabilityChecks() }) else {
+                fputs("FAIL: Capture stability regression checks failed\n", stderr)
+                return false
+            }
             print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")
             return true
         } catch {

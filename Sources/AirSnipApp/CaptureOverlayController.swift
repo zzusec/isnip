@@ -446,9 +446,12 @@ public final class CaptureSessionCoordinator {
 
     private func closeAllWindows() {
         for c in screenControllers {
-            c.panel.orderOut(nil)
+            c.panel.ignoresMouseEvents = true
+            c.panel.isReleasedWhenClosed = false
+            c.panel.close()
         }
         screenControllers.removeAll()
+        NSCursor.arrow.set()
     }
 }
 
@@ -516,6 +519,10 @@ final class OverlayScreenController {
 final class OverlayCanvasView: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    // Avoid the system monospaced font's CoreText ApplyFont exception on macOS 27.
+    static let magnifierFont = NSFont(name: "Menlo-Bold", size: 10.5) ?? .systemFont(ofSize: 10.5, weight: .semibold)
+    static let magnifierKeycapFont = NSFont(name: "Menlo-Bold", size: 8.5) ?? .systemFont(ofSize: 8.5, weight: .semibold)
 
     weak var ownerController: OverlayScreenController?
     weak var coordinator: CaptureSessionCoordinator?
@@ -1390,12 +1397,10 @@ final class OverlayCanvasView: NSView {
         ctx.setLineWidth(1.0)
         ctx.strokeEllipse(in: swatchRect)
 
-        let monoFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
         let coordFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
-        let keycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
-        let primaryAttrs: [NSAttributedString.Key: Any] = [.font: monoFont, .foregroundColor: NSColor.white]
+        let primaryAttrs: [NSAttributedString.Key: Any] = [.font: Self.magnifierFont, .foregroundColor: NSColor.white]
         let coordAttrs: [NSAttributedString.Key: Any] = [.font: coordFont, .foregroundColor: NSColor(calibratedWhite: 0.74, alpha: 1)]
-        let keycapAttrs: [NSAttributedString.Key: Any] = [.font: keycapFont, .foregroundColor: NSColor(calibratedWhite: 0.88, alpha: 1)]
+        let keycapAttrs: [NSAttributedString.Key: Any] = [.font: Self.magnifierKeycapFont, .foregroundColor: NSColor(calibratedWhite: 0.88, alpha: 1)]
 
         (centerColor.hexString as NSString).draw(at: NSPoint(x: gx0 + 17.5, y: infoY), withAttributes: primaryAttrs)
 
@@ -2905,6 +2910,7 @@ final class OverlayCanvasView: NSView {
     }
 
     private func updateCursor(at pt: ASPoint, flags: NSEvent.ModifierFlags) {
+        guard window?.isVisible == true else { return }
         if toolbarHitItems.contains(where: { $0.rect.contains(pt.cgPoint) }) {
             NSCursor.pointingHand.set()
             return

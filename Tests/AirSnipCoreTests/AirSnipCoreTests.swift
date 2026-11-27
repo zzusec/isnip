@@ -244,12 +244,44 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertTrue(downCanvas.undoLast())
         XCTAssertEqual(downCanvas.totalHeight, 10 + (40 + 12) + 10)
         XCTAssertNotNil(downCanvas.makeThumbnail(maxWidth: 80, maxHeight: 200))
+        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 26)), .still)
+        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 30)), .appended(offset: 4, rows: 18))
+        XCTAssertEqual(downCanvas.exportBuffer()?.rgba,
+                       Array(frameAt(yOffset: 0).rgba.prefix(50 * w * 4))
+                       + Array(content[(40 * w * 4)..<(70 * w * 4)])
+                       + Array(frameAt(yOffset: 30).rgba.suffix(10 * w * 4)))
+
+        // Revisiting already captured content must not prepend/append duplicate rows.
+        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 12)), .still)
+        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 30)), .still)
+        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 36)), .appended(offset: 6, rows: 6))
+        XCTAssertEqual(downCanvas.totalHeight, 96)
+
+        // Reusing a canvas starts a clean session.
+        downCanvas.seed(frameAt(yOffset: 0))
+        XCTAssertFalse(downCanvas.canUndo)
+        XCTAssertEqual(downCanvas.totalHeight, 60)
+        XCTAssertEqual(downCanvas.exportBuffer(), frameAt(yOffset: 0))
+
+        // Fill the remaining height budget instead of discarding the entire last step.
+        let limitedCanvas = LongshotCanvas(width: w, frameHeight: 60, maxHeight: 80)
+        XCTAssertEqual(limitedCanvas.push(frameAt(yOffset: 0)), .failed)
+        limitedCanvas.seed(frameAt(yOffset: 0))
+        XCTAssertEqual(limitedCanvas.push(frameAt(yOffset: 12)), .appended(offset: 12, rows: 12))
+        XCTAssertEqual(limitedCanvas.push(frameAt(yOffset: 26)), .limitReached)
+        XCTAssertEqual(limitedCanvas.totalHeight, 80)
+        XCTAssertEqual(limitedCanvas.exportBuffer()?.pixel(x: 30, y: 69),
+                       RGBAColor(r: content[(59 * w + 30) * 4],
+                                 g: content[(59 * w + 30) * 4 + 1],
+                                 b: content[(59 * w + 30) * 4 + 2]))
 
         // Upward scroll (e.g., scrolling chat history upwards)
         let upCanvas = LongshotCanvas(width: w, frameHeight: 60)
         upCanvas.seed(frameAt(yOffset: 50))
         XCTAssertEqual(upCanvas.push(frameAt(yOffset: 36)), .appended(offset: -14, rows: 14))
         XCTAssertEqual(upCanvas.totalHeight, 10 + (40 + 14) + 10)
+        XCTAssertEqual(upCanvas.push(frameAt(yOffset: 50)), .still)
+        XCTAssertEqual(upCanvas.totalHeight, 74)
     }
 
     func testOCRLinesJoinerCJKAndOutOfOrderSorting() {
