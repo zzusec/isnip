@@ -1,5 +1,7 @@
 import AppKit
 import Carbon
+import UniformTypeIdentifiers
+import VisionKit
 import AirSnipCore
 
 @MainActor
@@ -56,15 +58,19 @@ public final class PinManager: ObservableObject {
     }
 
     public func remove(_ pin: PinWindowController) {
+        pin.teardownResources()
         pin.window.orderOut(nil)
         windows.removeAll { $0 === pin }
+        MemoryReclaimer.schedule()
     }
 
     public func closeAll() {
         for w in windows {
+            w.teardownResources()
             w.window.orderOut(nil)
         }
         windows.removeAll()
+        MemoryReclaimer.schedule()
     }
 
     public func restoreAllClickThrough() {
@@ -85,8 +91,27 @@ public final class PinManager: ObservableObject {
 }
 
 private final class PinPanel: NSPanel {
+    weak var pinController: PinWindowController?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "c",
+           let pinController {
+            if pinController.copyLiveTextSelectionIfActive() {
+                return true
+            }
+            pinController.copyToClipboard()
+            return true
+        }
+        if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s",
+           let pinController {
+            pinController.savePin(forceDialog: flags.contains(.shift))
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 @MainActor
@@ -137,14 +162,19 @@ public final class PinWindowController: NSObject {
         self.window = panel
         super.init()
 
+        panel.pinController = self
         contentView.owner = self
         panel.contentView = contentView
-        contentView.needsDisplay = true
+        contentView.reloadImage(cgImage, logicalSize: baseSize)
     }
 
     public func show() {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(contentView)
+    }
+
+    public func teardownResources() {
+        contentView.teardownLiveText()
     }
 
     public func updateImage(_ newImage: CGImage) {
@@ -160,18 +190,19 @@ public final class PinWindowController: NSObject {
         frame.origin = NSPoint(x: center.x - baseSize.width * 0.5, y: center.y - baseSize.height * 0.5)
         window.setFrame(frame, display: true)
         contentView.frame = NSRect(origin: .zero, size: baseSize)
-        contentView.needsDisplay = true
+        contentView.reloadImage(newImage, logicalSize: baseSize)
     }
 
     public func setShowBorder(_ on: Bool) {
         showBorder = on
-        contentView.needsDisplay = true
+        contentView.refreshChrome()
     }
 
     public func setClickThrough(_ on: Bool) {
         isClickThrough = on
         window.ignoresMouseEvents = on
         window.alphaValue = on ? min(opacity, 0.82) : opacity
+        contentView.setLiveTextSuspended(on)
         if on {
             ToastHUD.show(L10n.tr("已开启穿透（菜单栏可恢复）", "Click-through enabled (restore from menu bar)"))
         }
@@ -196,7 +227,7 @@ public final class PinWindowController: NSObject {
         window.setFrame(NSRect(origin: newOrigin, size: NSSize(width: newW, height: newH)), display: true)
         contentView.frame = NSRect(x: 0, y: 0, width: newW, height: newH)
         contentView.showBadgeTemporarily("\(Int((zoomScale * 100).rounded()))%")
-        contentView.needsDisplay = true
+        contentView.refreshChrome()
     }
 
     public func adjustOpacity(delta: CGFloat) {
@@ -215,7 +246,7 @@ public final class PinWindowController: NSObject {
         f.size = baseSize
         window.setFrame(f, display: true)
         contentView.frame = NSRect(origin: .zero, size: baseSize)
-        contentView.needsDisplay = true
+        contentView.refreshChrome()
     }
 
     public func requestInlineAnnotate() {
@@ -226,11 +257,25 @@ public final class PinWindowController: NSObject {
         manager?.onRequestOCRPin?(self)
     }
 
+    @discardableResult
+    public func copyLiveTextSelectionIfActive() -> Bool {
+        guard let selected = contentView.activeLiveTextSelection, !selected.isEmpty else {
+            return false
+        }
+        OutputService.copyStringToClipboard(selected)
+        ToastHUD.show(L10n.tr("已复制选中文字", "Copied selected text"))
+        return true
+    }
+
     public func copyToClipboard() {
         let cfg = manager?.getConfig?()
         OutputService.copyImageToClipboard(cgImage, backingScale: backingScale, config: cfg) { _ in
             ToastHUD.show(L10n.tr("已复制", "Copied"))
         }
+    }
+
+    public func currentConfig() -> AirSnipConfig {
+        manager?.getConfig?() ?? AirSnipConfig()
     }
 
     public func savePin(forceDialog: Bool = false) {
@@ -260,39 +305,18 @@ public final class PinWindowController: NSObject {
     }
 }
 
+/// Non-interactive chrome layer rendered above VisionKit's Live Text overlay so the pin border
+/// and zoom/opacity badge always stay crisp and unobstructed.
 @MainActor
-private final class PinCanvasView: NSView {
+private final class PinChromeOverlayView: NSView {
     weak var owner: PinWindowController?
-    private var dragStartMouseScreen: NSPoint?
-    private var dragStartWindowOrigin: NSPoint?
-    private var badgeText: String?
-    private var badgeClearTask: Task<Void, Never>?
+    var badgeText: String?
 
-    override var acceptsFirstResponder: Bool { true }
-
-    func showBadgeTemporarily(_ text: String) {
-        badgeText = text
-        needsDisplay = true
-        badgeClearTask?.cancel()
-        badgeClearTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 850_000_000)
-            guard !Task.isCancelled else { return }
-            self?.badgeText = nil
-            self?.needsDisplay = true
-        }
-    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let owner, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let r: CGFloat = 6.5
-        let clipPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
-
-        ctx.saveGState()
-        ctx.addPath(clipPath)
-        ctx.clip()
-        ctx.interpolationQuality = .high
-        ctx.draw(owner.cgImage, in: bounds)
-        ctx.restoreGState()
 
         if owner.showBorder {
             let outerRect = bounds.insetBy(dx: 0.65, dy: 0.65)
@@ -309,7 +333,6 @@ private final class PinCanvasView: NSView {
             ctx.setLineWidth(0.8)
             ctx.strokePath()
         } else {
-            // Subtle crisp hairline rim even when border is toggled off so light-on-light pins stay defined
             let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
             let borderPath = CGPath(roundedRect: insetRect, cornerWidth: max(1, r - 0.5), cornerHeight: max(1, r - 0.5), transform: nil)
             ctx.addPath(borderPath)
@@ -336,12 +359,221 @@ private final class PinCanvasView: NSView {
             (badge as NSString).draw(at: NSPoint(x: pill.minX + 8, y: pill.minY + 3.5), withAttributes: attrs)
         }
     }
+}
+
+private final class PinFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
+    private let cgImage: CGImage
+    private let backingScale: Double
+    private let fileName: String
+    private let smartCompress: Bool
+    private let quality: PngCompressionQualityPreset
+    private let workQueue = OperationQueue()
+
+    init(
+        cgImage: CGImage,
+        backingScale: Double,
+        fileName: String,
+        smartCompress: Bool,
+        quality: PngCompressionQualityPreset
+    ) {
+        self.cgImage = cgImage
+        self.backingScale = backingScale
+        self.fileName = fileName
+        self.smartCompress = smartCompress
+        self.quality = quality
+        super.init()
+        workQueue.maxConcurrentOperationCount = 1
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        fileName
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        workQueue
+    }
+
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        do {
+            let raw = try ImageEncoder.encode(cgImage, format: .png, scale: max(1.0, backingScale))
+            if smartCompress {
+                let compressed = PngSmartCompressor.compress(raw, quality: quality, mode: .fastQuantizeOnly)
+                try compressed.data.write(to: url, options: .atomic)
+            } else {
+                try raw.write(to: url, options: .atomic)
+            }
+            completionHandler(nil)
+        } catch {
+            completionHandler(error)
+        }
+    }
+}
+
+@MainActor
+private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSDraggingSource {
+    weak var owner: PinWindowController? {
+        didSet { chromeView.owner = owner }
+    }
+
+    private let trackingImageView = NSImageView()
+    private let chromeView = PinChromeOverlayView()
+    private var liveTextOverlay: ImageAnalysisOverlayView?
+    private var liveTextTask: Task<Void, Never>?
+    private var liveTextSuspended = false
+    private var filePromiseDelegate: PinFilePromiseDelegate?
+
+    private var dragStartMouseScreen: NSPoint?
+    private var dragStartWindowOrigin: NSPoint?
+    private var pendingCommandDragEvent: NSEvent?
+    private var didStartFileDrag = false
+    private var badgeClearTask: Task<Void, Never>?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    var activeLiveTextSelection: String? {
+        guard let overlay = liveTextOverlay, overlay.hasActiveTextSelection else { return nil }
+        let selected = overlay.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return selected.isEmpty ? nil : overlay.selectedText
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6.5
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        trackingImageView.frame = bounds
+        trackingImageView.autoresizingMask = [.width, .height]
+        trackingImageView.imageScaling = .scaleAxesIndependently
+        trackingImageView.imageAlignment = .alignCenter
+        trackingImageView.isEditable = false
+        trackingImageView.allowsCutCopyPaste = false
+        trackingImageView.alphaValue = 0.0
+        addSubview(trackingImageView)
+
+        chromeView.frame = bounds
+        chromeView.autoresizingMask = [.width, .height]
+        addSubview(chromeView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        liveTextOverlay?.setContentsRectNeedsUpdate()
+        chromeView.needsDisplay = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point) else { return nil }
+        // Command-drag always routes directly to PinCanvasView to export PNG via NSFilePromiseProvider.
+        if NSEvent.modifierFlags.contains(.command) || liveTextSuspended {
+            return self
+        }
+        return super.hitTest(point)
+    }
+
+    func reloadImage(_ cgImage: CGImage, logicalSize: NSSize) {
+        trackingImageView.image = NSImage(cgImage: cgImage, size: logicalSize)
+        needsDisplay = true
+        chromeView.needsDisplay = true
+        scheduleLiveTextAnalysis(for: cgImage)
+    }
+
+    func refreshChrome() {
+        needsDisplay = true
+        chromeView.needsDisplay = true
+    }
+
+    func setLiveTextSuspended(_ suspended: Bool) {
+        liveTextSuspended = suspended
+        liveTextOverlay?.isHidden = suspended
+    }
+
+    func teardownLiveText() {
+        liveTextTask?.cancel()
+        liveTextTask = nil
+        badgeClearTask?.cancel()
+        badgeClearTask = nil
+        liveTextOverlay?.analysis = nil
+        liveTextOverlay?.removeFromSuperview()
+        liveTextOverlay = nil
+        trackingImageView.image = nil
+    }
+
+    private func scheduleLiveTextAnalysis(for cgImage: CGImage) {
+        liveTextTask?.cancel()
+        liveTextOverlay?.analysis = nil
+        liveTextOverlay?.removeFromSuperview()
+        liveTextOverlay = nil
+
+        guard ImageAnalyzer.isSupported, cgImage.width >= 24, cgImage.height >= 24 else { return }
+
+        liveTextTask = Task { @MainActor [weak self] in
+            let analyzer = ImageAnalyzer()
+            let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
+            guard let analysis = try? await analyzer.analyze(cgImage, orientation: .up, configuration: config),
+                  !Task.isCancelled,
+                  let self else {
+                return
+            }
+            guard analysis.hasResults(for: [.text, .machineReadableCode]) else { return }
+            let overlay = ImageAnalysisOverlayView(frame: self.bounds)
+            overlay.autoresizingMask = [.width, .height]
+            overlay.trackingImageView = self.trackingImageView
+            overlay.preferredInteractionTypes = [.textSelection, .dataDetectors]
+            overlay.isSupplementaryInterfaceHidden = true
+            overlay.delegate = self
+            overlay.analysis = analysis
+            overlay.isHidden = self.liveTextSuspended
+            self.addSubview(overlay, positioned: .below, relativeTo: self.chromeView)
+            self.liveTextOverlay = overlay
+            overlay.setContentsRectNeedsUpdate()
+        }
+    }
+
+    func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
+        CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    func showBadgeTemporarily(_ text: String) {
+        chromeView.badgeText = text
+        chromeView.needsDisplay = true
+        badgeClearTask?.cancel()
+        badgeClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 850_000_000)
+            guard !Task.isCancelled else { return }
+            self?.chromeView.badgeText = nil
+            self?.chromeView.needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let owner, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.interpolationQuality = .high
+        ctx.draw(owner.cgImage, in: bounds)
+    }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeKey()
         window?.makeFirstResponder(self)
-        if event.clickCount == 2 {
+        didStartFileDrag = false
+        pendingCommandDragEvent = nil
+
+        if event.clickCount == 2, activeLiveTextSelection == nil {
             owner?.closeSelf()
+            return
+        }
+        if event.modifierFlags.contains(.command) {
+            pendingCommandDragEvent = event
+            dragStartMouseScreen = NSEvent.mouseLocation
+            dragStartWindowOrigin = nil
             return
         }
         dragStartMouseScreen = NSEvent.mouseLocation
@@ -349,6 +581,14 @@ private final class PinCanvasView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let startEvent = pendingCommandDragEvent, let startMouse = dragStartMouseScreen, !didStartFileDrag {
+            let cur = NSEvent.mouseLocation
+            if hypot(cur.x - startMouse.x, cur.y - startMouse.y) >= 4.0 {
+                didStartFileDrag = true
+                beginCommandFileDrag(with: startEvent)
+            }
+            return
+        }
         guard let startMouse = dragStartMouseScreen,
               let startOrigin = dragStartWindowOrigin,
               let win = window else { return }
@@ -362,6 +602,44 @@ private final class PinCanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         dragStartMouseScreen = nil
         dragStartWindowOrigin = nil
+        pendingCommandDragEvent = nil
+        didStartFileDrag = false
+    }
+
+    private func beginCommandFileDrag(with event: NSEvent) {
+        guard let owner else { return }
+        let cfg = owner.currentConfig()
+        let baseName = cfg.nameStyle.formatBaseName()
+        let promiseDelegate = PinFilePromiseDelegate(
+            cgImage: owner.cgImage,
+            backingScale: owner.backingScale,
+            fileName: "\(baseName).png",
+            smartCompress: cfg.smartPngCompression,
+            quality: cfg.pngCompressionQuality
+        )
+        self.filePromiseDelegate = promiseDelegate
+
+        let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: promiseDelegate)
+        let draggingItem = NSDraggingItem(pasteboardWriter: provider)
+        let previewSide: CGFloat = 140
+        let aspect = max(0.2, bounds.width / max(1, bounds.height))
+        let previewSize = aspect >= 1
+            ? NSSize(width: previewSide, height: max(28, previewSide / aspect))
+            : NSSize(width: max(28, previewSide * aspect), height: previewSide)
+        let localPt = convert(event.locationInWindow, from: nil)
+        let previewRect = NSRect(
+            x: localPt.x - previewSize.width * 0.5,
+            y: localPt.y - previewSize.height * 0.5,
+            width: previewSize.width,
+            height: previewSize.height
+        )
+        let previewImage = NSImage(cgImage: owner.cgImage, size: previewSize)
+        draggingItem.setDraggingFrame(previewRect, contents: previewImage)
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -383,7 +661,9 @@ private final class PinCanvasView: NSView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         if (flags.contains(.command) || flags.contains(.control)), event.keyCode == UInt16(kVK_ANSI_C) {
-            owner.copyToClipboard()
+            if !owner.copyLiveTextSelectionIfActive() {
+                owner.copyToClipboard()
+            }
             return
         }
         if (flags.contains(.command) || flags.contains(.control)), event.keyCode == UInt16(kVK_ANSI_S) {
@@ -421,6 +701,18 @@ private final class PinCanvasView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let owner else { return nil }
         let menu = NSMenu(title: L10n.tr("贴图", "Pin"))
+        if activeLiveTextSelection != nil {
+            let copySelItem = NSMenuItem(
+                title: L10n.tr("复制选中文字", "Copy Selected Text"),
+                action: #selector(onCopySelectedText),
+                keyEquivalent: "c"
+            )
+            copySelItem.image = pinMenuIcon("text.badge.checkmark")
+            copySelItem.target = self
+            menu.addItem(copySelItem)
+            menu.addItem(.separator())
+        }
+
         let editItem = NSMenuItem(title: L10n.tr("标注", "Annotate"), action: #selector(onEdit), keyEquivalent: " ")
         editItem.keyEquivalentModifierMask = []
         editItem.image = pinMenuIcon("paintbrush.pointed")
@@ -433,7 +725,7 @@ private final class PinCanvasView: NSView {
         ocrItem.target = self
         menu.addItem(ocrItem)
 
-        let copyItem = NSMenuItem(title: L10n.tr("复制", "Copy"), action: #selector(onCopy), keyEquivalent: "c")
+        let copyItem = NSMenuItem(title: L10n.tr("复制图片", "Copy Image"), action: #selector(onCopy), keyEquivalent: activeLiveTextSelection == nil ? "c" : "")
         copyItem.image = pinMenuIcon("doc.on.doc")
         copyItem.target = self
         menu.addItem(copyItem)
@@ -485,6 +777,7 @@ private final class PinCanvasView: NSView {
         return menu
     }
 
+    @objc private func onCopySelectedText() { _ = owner?.copyLiveTextSelectionIfActive() }
     @objc private func onEdit() { owner?.requestInlineAnnotate() }
     @objc private func onOCR() { owner?.requestOCR() }
     @objc private func onCopy() { owner?.copyToClipboard() }

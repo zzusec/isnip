@@ -32,14 +32,34 @@ case "$req_arch" in
     ;;
 esac
 
-swift build -c release --arch "$swift_arch" >&2
-bin_dir=$(swift build -c release --arch "$swift_arch" --show-bin-path)
+set -- \
+  -c release \
+  --arch "$swift_arch" \
+  -Xswiftc -Osize \
+  -Xswiftc -gnone \
+  -Xswiftc -cross-module-optimization \
+  -Xswiftc -Xfrontend -Xswiftc -enable-single-module-llvm-emission \
+  -Xswiftc -Xfrontend -Xswiftc -internalize-at-link \
+  -Xswiftc -Xllvm -Xswiftc -ir-outliner \
+  -Xswiftc -Xllvm -Xswiftc -enable-linkonceodr-ir-outlining \
+  -Xswiftc -Xllvm -Xswiftc -enable-merge-functions \
+  -Xswiftc -Xllvm -Xswiftc -mergefunc-use-aliases \
+  -Xlinker -dead_strip \
+  -Xlinker -dead_strip_dylibs \
+  -Xlinker -x \
+  -Xlinker -exported_symbol -Xlinker _main \
+  -Xlinker -no_function_starts \
+  -Xlinker -objc_stubs_small
+
+swift build "$@" >&2
+bin_dir=$(swift build "$@" --show-bin-path)
 
 app=${ISNIP_OUT_APP:-"$root/dist/iSnip.app"}
 rm -rf "$app" "$root/dist/AirSnip.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers" "$app/Contents/Frameworks"
 
 cp "$bin_dir/iSnip" "$app/Contents/MacOS/iSnip"
+strip "$app/Contents/MacOS/iSnip" 2>/dev/null || strip -x "$app/Contents/MacOS/iSnip" 2>/dev/null || true
 cp "$root/Assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 if [ -f "$root/Assets/dingding-mp-qr.jpg" ]; then
   cp "$root/Assets/dingding-mp-qr.jpg" "$app/Contents/Resources/dingding-mp-qr.jpg"

@@ -395,16 +395,6 @@ public enum OutputService {
         public let initialResult: PngCompressionResult?
     }
 
-    private static func writePngDataToPasteboard(_ pngData: Data) -> Int {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        let item = NSPasteboardItem()
-        // Write PNG data ONLY (omitting uncompressed TIFF avoids 10-20 MB clipboard bloat!)
-        item.setData(pngData, forType: .png)
-        pb.writeObjects([item])
-        return pb.changeCount
-    }
-
     public static func copyImageToClipboard(
         _ cgImage: CGImage,
         backingScale: Double = 2.0,
@@ -425,7 +415,7 @@ public enum OutputService {
             return
         }
 
-        let initialChangeCount = writePngDataToPasteboard(rawPngData)
+        let clipGen = SmartClipboardController.shared.publishScreenshot(pngData: rawPngData)
         let shouldCompress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
         let qualityPreset = config?.pngCompressionQuality ?? .visuallyLossless
 
@@ -448,17 +438,19 @@ public enum OutputService {
                 quality: qualityPreset,
                 mode: .fastQuantizeOnly
             )
-            let afterStage1Count: Int? = await MainActor.run {
-                let pb = NSPasteboard.general
-                guard pb.changeCount == initialChangeCount else { return nil }
-                var nextCount = initialChangeCount
+            let stillOwnedAfterStage1: Bool = await MainActor.run {
+                let ok: Bool
                 if stage1.compressedBytes < rawPngData.count {
-                    nextCount = writePngDataToPasteboard(stage1.data)
+                    ok = SmartClipboardController.shared.upgradeCompressedData(stage1.data, generation: clipGen)
+                } else {
+                    ok = SmartClipboardController.shared.isOwned(generation: clipGen)
                 }
-                onCompressed?(stage1)
-                return nextCount
+                if ok {
+                    onCompressed?(stage1)
+                }
+                return ok
             }
-            guard let expectedCount = afterStage1Count else { return }
+            guard stillOwnedAfterStage1 else { return }
 
             // Stage 2: lossless `oxipng -o max` bit-stream squeeze in background
             let stage2 = PngSmartCompressor.optimizeWithOxipng(
@@ -469,14 +461,13 @@ public enum OutputService {
             )
             guard stage2.compressedBytes < stage1.compressedBytes else { return }
             await MainActor.run {
-                let pb = NSPasteboard.general
-                guard pb.changeCount == expectedCount else { return }
-                _ = writePngDataToPasteboard(stage2.data)
+                _ = SmartClipboardController.shared.upgradeCompressedData(stage2.data, generation: clipGen)
             }
         }
     }
 
     public static func copyStringToClipboard(_ text: String) {
+        SmartClipboardController.shared.clearOwnership()
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)

@@ -175,13 +175,11 @@ public final class OCRBubbleManager: ObservableObject {
 
         recognitionTask = Task { [weak self] in
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try LocalVisionOCR.recognizeDetailed(
-                        cgImage: image,
-                        languagePreference: lang,
-                        detectBarcodes: wantBarcodes
-                    )
-                }.value
+                let result = try await OCRWorkerClient.shared.recognizeDetailed(
+                    cgImage: image,
+                    languagePreference: lang,
+                    detectBarcodes: wantBarcodes
+                )
                 guard !Task.isCancelled, let self else { return }
                 self.isRecognizing = false
                 self.barcodes = result.barcodes
@@ -340,8 +338,18 @@ public final class OCRBubbleManager: ObservableObject {
         copyFeedbackTask?.cancel()
         copiedFeedback = false
         copiedTranslationFeedback = false
+        sourceImage = nil
         clearTranslation()
-        panel?.orderOut(nil)
+        guard let closingPanel = panel else { return }
+        closingPanel.orderOut(nil)
+        // Release the SwiftUI hosting view tree on the next runloop turn after dismissal
+        // so button action handlers finish safely, then reclaim heap pages.
+        DispatchQueue.main.async { [weak self, weak closingPanel] in
+            guard let self, let closingPanel, self.panel === closingPanel, !closingPanel.isVisible else { return }
+            closingPanel.contentView = nil
+            self.panel = nil
+            MemoryReclaimer.schedule()
+        }
     }
 
     var preferredPanelHeight: CGFloat {

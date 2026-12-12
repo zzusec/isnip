@@ -342,7 +342,7 @@ public enum LocalVisionOCR {
         }
     }
 
-    private static func makeWarmupImage() -> CGImage? {
+    public static func makeWarmupImage() -> CGImage? {
         let width = 480, height = 96
         guard let ctx = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,

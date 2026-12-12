@@ -12,6 +12,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     public let pinManager = PinManager()
     public let ocrBubbleManager = OCRBubbleManager()
     public var settingsController: SettingsWindowController?
+    private var settingsCloseObserver: NSObjectProtocol?
 
     private var statusItem: NSStatusItem?
     private let statusMenu = NSMenu(title: "iSnip")
@@ -32,7 +33,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         super.init()
 
         self.ocrBubbleManager.appLanguage = loadedConfig.language
-        self.settingsController = SettingsWindowController(appController: self)
+        // SettingsWindowController is created lazily in openSettings() and released on close
+        // to keep idle resident memory minimal.
 
         pinManager.getConfig = { [weak self] in
             self?.config ?? AirSnipConfig()
@@ -102,7 +104,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         if #available(macOS 15.0, *) {
             selectionTranslation.setEnabled(config.translation.showSelectionButton)
         }
-        LocalVisionOCR.prewarm(languagePreference: config.ocr.language)
+        OCRWorkerClient.shared.scheduleBackgroundPrewarm(languagePreference: config.ocr.language)
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -419,7 +421,37 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     // MARK: - Workflows
 
     public func openSettings() {
+        if settingsController == nil {
+            settingsController = SettingsWindowController(appController: self)
+            installSettingsCloseObserverIfNeeded()
+        }
         settingsController?.show()
+    }
+
+    private func installSettingsCloseObserverIfNeeded() {
+        guard settingsCloseObserver == nil else { return }
+        settingsCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let closedWindow = note.object as? NSWindow,
+                  closedWindow.toolbar?.identifier == "io.zzusec.airsnip.settings.toolbar" else {
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak closedWindow] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let closedWindow, closedWindow.isVisible { return }
+                    self.settingsController = nil
+                    if let observer = self.settingsCloseObserver {
+                        NotificationCenter.default.removeObserver(observer)
+                        self.settingsCloseObserver = nil
+                    }
+                    MemoryReclaimer.schedule()
+                }
+            }
+        }
     }
 
     public func triggerCapture() {
@@ -622,6 +654,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         coordinator.onSessionEnded = { [weak self] in
             self?.activeCaptureSession = nil
+            MemoryReclaimer.schedule()
         }
         return coordinator
     }
@@ -646,6 +679,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             let currentCfg = self?.config
             let showToast = currentCfg?.showCompletionToast ?? true
             self?.activeLongshotSession = nil
+            MemoryReclaimer.schedule()
             OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: currentCfg) { _ in
                 guard showToast else { return }
                 ToastHUD.show(L10n.tr("已复制", "Copied"))
@@ -654,6 +688,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ls.onFinishSave = { [weak self] cgImg, scale, forceDialog in
             guard let self else { return }
             self.activeLongshotSession = nil
+            MemoryReclaimer.schedule()
             OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: self.config)
             var cfg = self.config
             let showToast = cfg.showCompletionToast
@@ -672,11 +707,13 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         ls.onFinishEdit = { [weak self] cgImg, scale, scr in
             self?.activeLongshotSession = nil
+            MemoryReclaimer.schedule()
             self?.startStandaloneAnnotateSession(image: cgImg, scale: scale, screen: scr)
         }
         ls.onFinishOCR = { [weak self] cgImg in
             guard let self else { return }
             self.activeLongshotSession = nil
+            MemoryReclaimer.schedule()
             self.ocrBubbleManager.recognizeAndPresent(
                 rawSelectionImage: cgImg,
                 anchorScreenPoint: nil,
@@ -685,6 +722,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         ls.onCancel = { [weak self] in
             self?.activeLongshotSession = nil
+            MemoryReclaimer.schedule()
         }
         activeLongshotSession = ls
         ls.start()
@@ -716,11 +754,18 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        OCRWorkerClient.shared.terminateWorkerIfRunning()
+    }
 }
 
 @main
 public enum AirSnipMain {
     public static func main() {
+        if CommandLine.arguments.contains("--ocr-worker") {
+            OCRWorkerProcess.runMainLoop()
+        }
         if CommandLine.arguments.contains("--window-capture-self-test") {
             let ok = MainActor.assumeIsolated { SmokeTestRunner.runWindowCaptureChecks() }
             exit(ok ? 0 : 1)
