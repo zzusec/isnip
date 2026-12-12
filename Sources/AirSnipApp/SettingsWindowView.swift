@@ -222,10 +222,10 @@ public struct SettingsRootView: View {
                         HeaderIconButton(
                             symbol: "arrow.clockwise",
                             isActive: false,
-                            spinning: updateState.isChecking,
+                            spinning: updateState.isChecking || app.otaUpdater.phase.isBusy,
                             helpText: L10n.tr("检查更新", "Check for Updates", in: lang)
                         ) {
-                            updateState.checkNow(lang: lang, showToast: selectedTab != .about)
+                            app.otaUpdater.checkManually()
                         }
 
                         HeaderIconButton(
@@ -762,7 +762,7 @@ private struct GeneralSettingsPane: View {
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(p.statusOk)
-                                .frame(width: 6, height: 6)
+                                .frame(width: 7, height: 7)
                             Text(L10n.tr("已授权", "Granted", in: lang))
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .foregroundStyle(p.inkMono)
@@ -801,7 +801,7 @@ private struct GeneralSettingsPane: View {
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(p.statusOk)
-                                .frame(width: 6, height: 6)
+                                .frame(width: 7, height: 7)
                             Text(L10n.tr("已授权", "Granted", in: lang))
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .foregroundStyle(p.inkMono)
@@ -1781,12 +1781,8 @@ private struct AboutSettingsPane: View {
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
-        let configDirURL = app.configURL.deletingLastPathComponent()
-        let configDisplayPath = OutputService.displayPath(for: configDirURL)
-        let saveDirURL = OutputService.defaultSaveDirectoryURL(for: app.config)
-        let saveDisplayPath = OutputService.displayPath(for: saveDirURL)
         let repoURL = URL(string: "https://github.com/zzusec/isnip")!
-        let releasesURL = URL(string: "https://github.com/zzusec/isnip/releases")!
+        let availableRelease = app.otaUpdater.availableRelease ?? updateState.latestRelease
         let subText = updateState.statusText(in: lang)
 
         MagpieCard {
@@ -1799,28 +1795,20 @@ private struct AboutSettingsPane: View {
                         .font(.system(size: 13, weight: .regular, design: .monospaced))
                         .foregroundStyle(p.inkMono)
 
-                    if let rel = updateState.latestRelease {
-                        MagpieTextAction(L10n.tr("下载 v\(rel.version)", "Download v\(rel.version)", in: lang), prominent: true) {
-                            NSWorkspace.shared.open(rel.downloadURL ?? rel.htmlURL)
+                    if let rel = availableRelease {
+                        MagpieTextAction(L10n.tr("更新至 v\(rel.version)", "Update to v\(rel.version)", in: lang), prominent: true) {
+                            app.otaUpdater.presentAvailableUpdate()
                         }
                     } else {
                         MagpieTextAction(
-                            updateState.isChecking
+                            updateState.isChecking || app.otaUpdater.phase.isBusy
                                 ? L10n.tr("检查中…", "Checking…", in: lang)
                                 : L10n.tr("检查更新", "Check for Updates", in: lang)
                         ) {
-                            updateState.checkNow(lang: lang)
+                            app.otaUpdater.checkManually()
                         }
-                        .disabled(updateState.isChecking)
+                        .disabled(updateState.isChecking || app.otaUpdater.phase.isBusy)
                     }
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("更新内容", "Release Notes", in: lang)) {
-                MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
-                    NSWorkspace.shared.open(releasesURL)
                 }
             }
 
@@ -1829,8 +1817,8 @@ private struct AboutSettingsPane: View {
             MagpieSettingRow(
                 title: L10n.tr("自动更新检查", "Automatic Update Check", in: lang),
                 infoTip: L10n.tr(
-                    "应用启动 3 秒后静默检查一次最新版本，无后台轮询，常驻 0% CPU",
-                    "Checks GitHub Releases once silently 3s after launch; no background polling, 0% idle CPU",
+                    "启动与后台定期静默检查新版本，发现更新时自动提醒并支持应用内一键升级",
+                    "Checks for new releases automatically in the background and prompts for one-click in-app updates",
                     in: lang
                 )
             ) {
@@ -1844,17 +1832,6 @@ private struct AboutSettingsPane: View {
 
             MagpieRowDivider()
 
-            MagpieSettingRow(title: L10n.tr("操作完成提示", "Completion Toast", in: lang)) {
-                MagpieBooleanSwitch(
-                    isOn: Binding(
-                        get: { app.config.showCompletionToast },
-                        set: { v in app.updateConfig { $0.showCompletionToast = v } }
-                    )
-                )
-            }
-
-            MagpieRowDivider()
-
             MagpieSettingRow(title: L10n.tr("下载源", "Repository", in: lang)) {
                 HStack(spacing: 10) {
                     Text("github.com/zzusec/isnip")
@@ -1862,55 +1839,6 @@ private struct AboutSettingsPane: View {
                         .foregroundStyle(p.inkMono)
                     MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
                         NSWorkspace.shared.open(repoURL)
-                    }
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("配置目录", "Config Directory", in: lang)) {
-                HStack(spacing: 6) {
-                    Text(configDisplayPath)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(p.inkMono)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 340, alignment: .trailing)
-                    MagpieCopyButton(value: configDirURL.path)
-                    MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
-                        try? FileManager.default.createDirectory(at: configDirURL, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(configDirURL)
-                    }
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("默认保存目录", "Default Save Directory", in: lang)) {
-                HStack(spacing: 6) {
-                    Text(saveDisplayPath)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(p.inkMono)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 340, alignment: .trailing)
-                    MagpieCopyButton(value: saveDirURL.path)
-                    MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
-                        try? FileManager.default.createDirectory(at: saveDirURL, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(saveDirURL)
-                    }
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("开源协议", "License", in: lang)) {
-                HStack(spacing: 10) {
-                    Text("GPL-3.0-only")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(p.inkMono)
-                    MagpieTextAction(L10n.tr("查看", "View", in: lang)) {
-                        NSWorkspace.shared.open(URL(string: "https://github.com/zzusec/isnip/blob/main/LICENSE")!)
                     }
                 }
             }
@@ -1947,7 +1875,6 @@ private struct SettingsSearchResultsPane: View {
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let saveDirURL = OutputService.defaultSaveDirectoryURL(for: app.config)
-        let configDirURL = app.configURL.deletingLastPathComponent()
 
         let allEntries: [SearchEntry] = [
             SearchEntry(id: "gen.autostart", keywords: "通用 general 开机自动启动 登录启动 launch at login autostart") {
@@ -2148,18 +2075,7 @@ private struct SettingsSearchResultsPane: View {
                         Text(UpdateChecker.currentVersion)
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(p.inkMono)
-                        MagpieTextAction(L10n.tr("检查更新", "Check for Updates", in: lang)) { updateState.checkNow(lang: lang) }
-                    }
-                })
-            },
-            SearchEntry(id: "ab.cfg", keywords: "关于 about 配置目录 config.json 路径 协议 github directory license") {
-                AnyView(MagpieSettingRow(title: L10n.tr("配置目录", "Config Directory", in: lang), subtitle: SettingsTab.about.title(in: lang)) {
-                    HStack(spacing: 6) {
-                        Text(OutputService.displayPath(for: configDirURL))
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(p.inkMono)
-                        MagpieCopyButton(value: configDirURL.path)
-                        MagpieTextAction(L10n.tr("打开", "Open", in: lang)) { NSWorkspace.shared.open(configDirURL) }
+                        MagpieTextAction(L10n.tr("检查更新", "Check for Updates", in: lang)) { app.otaUpdater.checkManually() }
                     }
                 })
             },
@@ -2177,8 +2093,8 @@ private struct SettingsSearchResultsPane: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(p.inkPrimary)
                     Text(L10n.tr(
-                        "请尝试输入关键词，如：压缩、窗口、长截图、翻译、快捷键、配置目录",
-                        "Try keywords like: compression, window, longshot, translate, shortcuts, config",
+                        "请尝试输入关键词，如：压缩、窗口、长截图、翻译、快捷键",
+                        "Try keywords like: compression, window, longshot, translate, shortcuts",
                         in: lang
                     ))
                     .font(.system(size: 12))

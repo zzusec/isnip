@@ -147,11 +147,11 @@ public struct MagpiePalette {
             : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
     }
 
-    /// Semantic status colors (restrained saturation)
+    /// Semantic status colors
     public var statusOk: Color {
         isDark
-            ? Color(.sRGB, red: 0.28, green: 0.78, blue: 0.52, opacity: 1.0)
-            : Color(.sRGB, red: 0.10, green: 0.56, blue: 0.34, opacity: 1.0)
+            ? Color(.sRGB, red: 0.204, green: 0.827, blue: 0.416, opacity: 1.0)
+            : Color(.sRGB, red: 0.133, green: 0.773, blue: 0.369, opacity: 1.0)
     }
 
     public var statusWarn: Color {
