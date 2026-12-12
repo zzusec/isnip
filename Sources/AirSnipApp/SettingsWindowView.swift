@@ -965,24 +965,6 @@ private struct CaptureAndPinPane: View {
 
             MagpieRowDivider()
 
-            MagpieSettingRow(
-                title: L10n.tr("窗体截图保留阴影", "Keep Window Shadow", in: lang),
-                infoTip: L10n.tr(
-                    "窗体截图模式下按住 Option 点击窗口可临时切换无阴影",
-                    "Hold Option while clicking a window to temporarily toggle shadow",
-                    in: lang
-                )
-            ) {
-                MagpieBooleanSwitch(
-                    isOn: Binding(
-                        get: { app.config.windowCaptureShadow },
-                        set: { v in app.updateConfig { $0.windowCaptureShadow = v } }
-                    )
-                )
-            }
-
-            MagpieRowDivider()
-
             MagpieSettingRow(title: L10n.tr("页面长截图自动翻页", "Auto-Scroll Longshot", in: lang)) {
                 MagpieBooleanSwitch(
                     isOn: Binding(
@@ -1661,27 +1643,6 @@ private struct OCRSettingsPane: View {
         let p = MagpiePalette(colorScheme: colorScheme)
 
         MagpieCard {
-            MagpieSettingRow(
-                title: L10n.tr("识别语言", "Recognition Language", in: lang),
-                infoTip: L10n.tr(
-                    "基于端侧 Apple Vision 离线文字识别，全程不上传网络",
-                    "Runs 100% offline on-device via Apple Vision; images never leave your Mac",
-                    in: lang
-                )
-            ) {
-                MagpieMenuPicker(
-                    L10n.tr("识别语言", "Recognition Language", in: lang),
-                    options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
-                    selection: Binding(
-                        get: { app.config.ocr.language },
-                        set: { l in app.updateConfig { $0.ocr.language = l } }
-                    ),
-                    minWidth: 132
-                )
-            }
-
-            MagpieRowDivider()
-
             MagpieSettingRow(title: L10n.tr("自动复制识别结果", "Auto-Copy Result", in: lang)) {
                 MagpieBooleanSwitch(
                     isOn: Binding(
@@ -2114,14 +2075,6 @@ private struct SettingsSearchResultsPane: View {
                     )
                 })
             },
-            SearchEntry(id: "cap.shadow", keywords: "截图 capture 窗体截图保留阴影 窗口 自动识别窗口 window shadow snap") {
-                AnyView(MagpieSettingRow(title: L10n.tr("窗体截图保留阴影", "Keep Window Shadow", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
-                    MagpieBooleanSwitch(isOn: Binding(
-                        get: { app.config.windowCaptureShadow },
-                        set: { v in app.updateConfig { $0.windowCaptureShadow = v } }
-                    ))
-                })
-            },
             SearchEntry(id: "cap.longshot", keywords: "截图 capture 页面长截图 自动翻页 翻页速度 高度上限 scrolling longshot auto-scroll") {
                 AnyView(MagpieSettingRow(title: L10n.tr("页面长截图自动翻页", "Auto-Scroll Longshot", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
                     MagpieBooleanSwitch(isOn: Binding(
@@ -2171,18 +2124,6 @@ private struct SettingsSearchResultsPane: View {
             SearchEntry(id: "ed.style", keywords: "标注 annotation 线宽 模糊强度 字号 填充 调色板 颜色 stroke blur font color") {
                 AnyView(MagpieSettingRow(title: L10n.tr("标注默认样式与颜色", "Annotation Style & Colors", in: lang), subtitle: SettingsTab.editor.title(in: lang)) {
                     MagpieTextAction(L10n.tr("打开标注设置", "Open Annotation", in: lang), prominent: true) { onSelectTab(.editor) }
-                })
-            },
-            SearchEntry(id: "ocr.lang", keywords: "OCR 与翻译 识别语言 中文 英文 日语 韩语 离线识字 recognition language") {
-                AnyView(MagpieSettingRow(title: L10n.tr("识别语言", "Recognition Language", in: lang), subtitle: SettingsTab.ocr.title(in: lang)) {
-                    MagpieMenuPicker(
-                        L10n.tr("识别语言", "Recognition Language", in: lang),
-                        options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
-                        selection: Binding(
-                            get: { app.config.ocr.language },
-                            set: { l in app.updateConfig { $0.ocr.language = l } }
-                        )
-                    )
                 })
             },
             SearchEntry(id: "ocr.qr", keywords: "OCR 与翻译 二维码 条码 自动复制 合并换行 qr barcode") {
@@ -2236,8 +2177,8 @@ private struct SettingsSearchResultsPane: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(p.inkPrimary)
                     Text(L10n.tr(
-                        "请尝试输入关键词，如：压缩、阴影、长截图、翻译、快捷键、配置目录",
-                        "Try keywords like: compression, shadow, longshot, translate, shortcuts, config",
+                        "请尝试输入关键词，如：压缩、窗口、长截图、翻译、快捷键、配置目录",
+                        "Try keywords like: compression, window, longshot, translate, shortcuts, config",
                         in: lang
                     ))
                     .font(.system(size: 12))

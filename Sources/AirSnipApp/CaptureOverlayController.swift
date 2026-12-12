@@ -156,9 +156,9 @@ public final class CaptureSessionCoordinator {
         return ctrl.canvasView.renderVerificationSample(selection: selection)
     }
 
-    public func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect, includeShadow: Bool) -> CGImage? {
+    public func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect) -> CGImage? {
         guard let ctrl = screenControllers.first else { return nil }
-        return ctrl.canvasView.renderIsolatedWindowVerificationSample(windowImage: windowImage, rect: rect, includeShadow: includeShadow)
+        return ctrl.canvasView.renderIsolatedWindowVerificationSample(windowImage: windowImage, rect: rect)
     }
 
     public func renderStandaloneAnnotatedOutputSample() -> CGImage? {
@@ -531,7 +531,6 @@ final class OverlayCanvasView: NSView {
         let rawImage: CGImage
         let rawBuffer: PixelBufferRGBA
         let pixelScale: Double
-        var includeShadow: Bool
         let ownerName: String
         var isWindowCapture: Bool = true
     }
@@ -718,7 +717,6 @@ final class OverlayCanvasView: NSView {
             rawImage: cgImage,
             rawBuffer: rawBuffer,
             pixelScale: pixelScale,
-            includeShadow: false,
             ownerName: "",
             isWindowCapture: false
         )
@@ -740,17 +738,16 @@ final class OverlayCanvasView: NSView {
             ),
             select: false
         )
-        return bakeCurrentSelectionOutput(applyWindowShadow: true)
+        return bakeCurrentSelectionOutput()
     }
 
-    func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect, includeShadow: Bool) -> CGImage? {
+    func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect) -> CGImage? {
         guard let rawBuf = PixelBufferRGBA(cgImage: windowImage) else { return nil }
         let pxScale = Double(windowImage.width) / max(1.0, rect.width)
         isolatedWindowCapture = IsolatedWindowCapture(
             rawImage: windowImage,
             rawBuffer: rawBuf,
             pixelScale: pxScale,
-            includeShadow: includeShadow,
             ownerName: "SampleApp"
         )
         selection = rect
@@ -768,7 +765,7 @@ final class OverlayCanvasView: NSView {
             ),
             select: false
         )
-        let out = bakeCurrentSelectionOutput(applyWindowShadow: true)
+        let out = bakeCurrentSelectionOutput()
         isolatedWindowCapture = nil
         selection = nil
         selectionLocked = false
@@ -1050,13 +1047,6 @@ final class OverlayCanvasView: NSView {
 
                 let r = sel.cgRect
                 ctx.saveGState()
-                if iso.includeShadow {
-                    ctx.setShadow(
-                        offset: CGSize(width: 0, height: 10.0),
-                        blur: 26.0,
-                        color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.42)
-                    )
-                }
                 ctx.translateBy(x: r.minX, y: r.maxY)
                 ctx.scaleBy(x: 1, y: -1)
                 ctx.interpolationQuality = .high
@@ -1078,10 +1068,9 @@ final class OverlayCanvasView: NSView {
                     AnnotationRenderer.drawSelectionGizmos(in: ctx, for: selObj)
                 }
 
-                let shadowTag = (iso.isWindowCapture && !iso.includeShadow) ? L10n.tr(" · 无阴影", " · No Shadow") : ""
                 let pillText = iso.ownerName.isEmpty
-                    ? "\(iso.rawImage.width) × \(iso.rawImage.height)\(shadowTag)"
-                    : "\(iso.ownerName) · \(iso.rawImage.width) × \(iso.rawImage.height)\(shadowTag)"
+                    ? "\(iso.rawImage.width) × \(iso.rawImage.height)"
+                    : "\(iso.ownerName) · \(iso.rawImage.width) × \(iso.rawImage.height)"
                 drawDimensionPill(in: ctx, selection: sel, text: pillText)
             } else {
                 // 2. Dim outside selection
@@ -3361,19 +3350,15 @@ final class OverlayCanvasView: NSView {
             if !moved {
                 if windowPickerMode {
                     if let cand = hoveredWindowCandidate ?? resolveHoveredWindowCandidate(at: pt) {
-                        let defaultShadow = coordinator?.config.windowCaptureShadow ?? true
-                        let includeShadow = event.modifierFlags.contains(.option) ? !defaultShadow : defaultShadow
                         dragOp = .none
-                        captureAndPresentIsolatedWindow(candidate: cand, includeShadow: includeShadow)
+                        captureAndPresentIsolatedWindow(candidate: cand)
                         return
                     }
                 } else if let cand = hoveredWindowCandidate ?? resolveHoveredWindowCandidate(at: pt),
                           coordinator?.config.windowSnap == true {
                     if coordinator?.canToggleWindowPickerWithSpace == true {
-                        let defaultShadow = coordinator?.config.windowCaptureShadow ?? true
-                        let includeShadow = event.modifierFlags.contains(.option) ? !defaultShadow : defaultShadow
                         dragOp = .none
-                        captureAndPresentIsolatedWindow(candidate: cand, includeShadow: includeShadow)
+                        captureAndPresentIsolatedWindow(candidate: cand)
                         return
                     }
                     selection = cand.rect
@@ -4035,7 +4020,7 @@ final class OverlayCanvasView: NSView {
         needsDisplay = true
     }
 
-    private func captureAndPresentIsolatedWindow(candidate: WindowSnapCandidate, includeShadow: Bool) {
+    private func captureAndPresentIsolatedWindow(candidate: WindowSnapCandidate) {
         guard !isCapturingIsolatedWindow else { return }
         isCapturingIsolatedWindow = true
         let fallbackScale = snapshot.backingScale
@@ -4091,7 +4076,6 @@ final class OverlayCanvasView: NSView {
                 rawImage: capturedCG,
                 rawBuffer: rawBuf,
                 pixelScale: effectiveScale,
-                includeShadow: includeShadow,
                 ownerName: candidate.ownerName
             )
             self.selection = displayRect
@@ -4116,7 +4100,7 @@ final class OverlayCanvasView: NSView {
         return snapshot.cgImage.cropping(to: pxRect)
     }
 
-    private func bakeCurrentSelectionOutput(applyWindowShadow: Bool = true) -> CGImage? {
+    private func bakeCurrentSelectionOutput() -> CGImage? {
         commitInlineEditorsIfNeeded()
         if let iso = isolatedWindowCapture, let sel = selection {
             let baseCG = iso.rawImage
@@ -4130,10 +4114,6 @@ final class OverlayCanvasView: NSView {
                     selectionOrigin: ASPoint(sel.minX, sel.minY),
                     pixelScale: iso.pixelScale
                 ) ?? baseCG
-            }
-            if applyWindowShadow && iso.includeShadow {
-                let shadowScale = iso.isWindowCapture ? iso.pixelScale : snapshot.backingScale
-                return AnnotationRenderer.applyWindowDropShadow(to: baked, scale: shadowScale) ?? baked
             }
             return baked
         }
@@ -4158,17 +4138,17 @@ final class OverlayCanvasView: NSView {
     }
 
     private func triggerCopyOutput() {
-        guard let out = bakeCurrentSelectionOutput(applyWindowShadow: true) else { return }
+        guard let out = bakeCurrentSelectionOutput() else { return }
         coordinator?.finishWithCopy(image: out, scale: outputBackingScale)
     }
 
     private func triggerSaveOutput(forceDialog: Bool = false) {
-        guard let out = bakeCurrentSelectionOutput(applyWindowShadow: true) else { return }
+        guard let out = bakeCurrentSelectionOutput() else { return }
         coordinator?.finishWithSave(image: out, scale: outputBackingScale, forceDialog: forceDialog)
     }
 
     private func triggerPinOutput() {
-        guard let sel = selection, let out = bakeCurrentSelectionOutput(applyWindowShadow: false) else { return }
+        guard let sel = selection, let out = bakeCurrentSelectionOutput() else { return }
         let sFrame = snapshot.frameInGlobalAppKit
         let appKitOrigin = CGPoint(
             x: sFrame.minX + CGFloat(sel.minX),

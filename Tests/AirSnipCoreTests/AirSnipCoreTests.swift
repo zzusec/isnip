@@ -850,6 +850,60 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(pageCanvas.totalHeight, 30 + (190 + 142 + 160 + 160) + 20)
     }
 
+    func testLongshotNavigationBecomesStickyAfterFirstScroll() throws {
+        let width = 180, height = 240, toolbar = 24, navigation = 24, navigationY = 200
+        let documentHeight = 1200
+        var document = [UInt8](repeating: 255, count: width * documentHeight * 4)
+        for y in 0..<documentHeight {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                document[i] = UInt8(((y / 7) * 37 + x * 3) & 255)
+                document[i + 1] = UInt8(((y / 7) * 73 + y * 5) & 255)
+                document[i + 2] = UInt8(((y / 7) * 19 + (x ^ y)) & 255)
+            }
+        }
+        func frame(_ offset: Int) -> PixelBufferRGBA {
+            var bytes = [UInt8](repeating: 255, count: width * height * 4)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let i = (y * width + x) * 4
+                    if y < toolbar {
+                        bytes[i] = 35
+                        bytes[i + 1] = UInt8(60 + x / 2)
+                        bytes[i + 2] = 120
+                    } else {
+                        let row = offset >= navigationY && y < toolbar + navigation
+                            ? navigationY + y - toolbar : offset + y - toolbar
+                        let source = (row * width + x) * 4
+                        bytes[i..<(i + 4)] = document[source..<(source + 4)]
+                    }
+                }
+            }
+            return PixelBufferRGBA(width: width, height: height, rgba: bytes)
+        }
+        let initial = frame(0)
+        let canvas = LongshotCanvas(width: width, frameHeight: height,
+                                   params: LongshotParams(minRatio: 0.84, minFixedRows: 8))
+        canvas.seed(initial)
+        XCTAssertEqual(canvas.push(frame(120)), .appended(offset: 120, rows: 120))
+        XCTAssertEqual(canvas.headerHeight, toolbar)
+        for offset in [270, 420, 570] {
+            XCTAssertEqual(canvas.push(frame(offset)), .appended(offset: 150, rows: 150))
+        }
+        XCTAssertEqual(canvas.push(frame(570)), .still)
+        // Revisit the area where the navigation leaves the top, then continue without duplicates.
+        for offset in [420, 270, 120, 270, 420, 570] {
+            XCTAssertEqual(canvas.push(frame(offset)), .still)
+        }
+        XCTAssertEqual(canvas.push(frame(720)), .appended(offset: 150, rows: 150))
+        let output = try XCTUnwrap(canvas.exportBuffer())
+        XCTAssertEqual(output.height, height + 720)
+        XCTAssertEqual(canvas.headerHeight, toolbar)
+        let expected = Array(initial.rgba.prefix(toolbar * width * 4))
+            + Array(document.prefix((height - toolbar + 720) * width * 4))
+        XCTAssertTrue(output.rgba == expected, "Sticky navigation must not duplicate or drop document rows")
+    }
+
     func testLongshotRealBrowserStickyHeaderSubpixelNoiseSidebarAndNoDuplicateDump() throws {
         let w = 640
         let fh = 440

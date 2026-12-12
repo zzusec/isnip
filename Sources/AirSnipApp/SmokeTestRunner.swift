@@ -211,18 +211,21 @@ public enum SmokeTestRunner {
         for mode: CaptureSessionCoordinator.SessionMode in [.normalCapture, .directWindowCapture] {
             let result = capture(mode: mode, windowID: windowID)
             guard result.completed, let image = result.image, hasTransparentCorners(image),
+                  image.width == Int((sourceWindow.frame.width * screen.backingScaleFactor).rounded()),
+                  image.height == Int((sourceWindow.frame.height * screen.backingScaleFactor).rounded()),
                   let png = try? ImageEncoder.encode(image, format: .png, smartPngCompression: true),
                   let source = CGImageSourceCreateWithData(png as CFData, nil),
                   let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil), hasTransparentCorners(decoded) else {
                 fputs("FAIL: Window click or compressed PNG lost native transparent corners\n", stderr)
                 return false
             }
-            let shadowed = capture(mode: mode, windowID: windowID, shadow: true)
-            let toggled = capture(mode: mode, windowID: windowID, shadow: true, option: true)
-            guard let shadowImage = shadowed.image, hasTransparentCorners(shadowImage), shadowImage.width > image.width,
-                  let toggledImage = toggled.image, hasTransparentCorners(toggledImage), toggledImage.width == image.width else {
-                fputs("FAIL: Window shadow setting or Option override changed\n", stderr)
-                return false
+            for option in [false, true] {
+                let legacy = capture(mode: mode, windowID: windowID, shadow: true, option: option)
+                guard let legacyImage = legacy.image, hasTransparentCorners(legacyImage),
+                      legacyImage.width == image.width, legacyImage.height == image.height else {
+                    fputs("FAIL: Legacy shadow setting or Option expanded the window capture\n", stderr)
+                    return false
+                }
             }
             let failed = capture(mode: mode, windowID: 0)
             guard failed.completed, failed.image == nil else {
@@ -247,7 +250,7 @@ public enum SmokeTestRunner {
             fputs("FAIL: Disabled window snap still captured a window\n", stderr)
             return false
         }
-        print("[window-capture] PASS: 原生透明四角、PNG 压缩、窗口吸附、独立捕获、阴影切换、失败不回退及手动框选/OCR/长截图边界")
+        print("[window-capture] PASS: 窗体精确尺寸、透明圆角、PNG 压缩、旧配置兼容、失败不回退及手动框选/OCR/长截图边界")
         return true
     }
 
@@ -882,7 +885,7 @@ public enum SmokeTestRunner {
                     }
                 }
 
-                // Verify Isolated Window Capture baking (transparent rounded corners + red annotation + macOS drop shadow)
+                // Window annotations preserve the exact dimensions and native transparent corners.
                 var isolatedWindowOK = false
                 let winPxW = 320
                 let winPxH = 200
@@ -900,16 +903,15 @@ public enum SmokeTestRunner {
                     winCtx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0))
                     winCtx.fillPath()
                     if let mockWinCG = winCtx.makeImage(),
-                       let shadowedWinCG = coordinator.renderIsolatedWindowVerificationSample(
+                       let windowCG = coordinator.renderIsolatedWindowVerificationSample(
                            windowImage: mockWinCG,
-                           rect: ASRect(x: 80, y: 80, width: 160, height: 100),
-                           includeShadow: true
+                           rect: ASRect(x: 80, y: 80, width: 160, height: 100)
                        ),
-                       let shadowedBuf = PixelBufferRGBA(cgImage: shadowedWinCG) {
-                        let cornerAlpha = shadowedBuf.pixel(x: 0, y: 0).a
-                        let centerPixel = shadowedBuf.pixel(x: shadowedWinCG.width / 2, y: shadowedWinCG.height / 2)
-                        isolatedWindowOK = shadowedWinCG.width > winPxW
-                            && shadowedWinCG.height > winPxH
+                       let windowBuf = PixelBufferRGBA(cgImage: windowCG) {
+                        let cornerAlpha = windowBuf.pixel(x: 0, y: 0).a
+                        let centerPixel = windowBuf.pixel(x: windowCG.width / 2, y: windowCG.height / 2)
+                        isolatedWindowOK = windowCG.width == winPxW
+                            && windowCG.height == winPxH
                             && cornerAlpha == 0
                             && centerPixel.a == 255
                     }

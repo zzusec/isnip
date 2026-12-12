@@ -603,7 +603,8 @@ public enum LongshotStitcher {
         nextSig: RowSignatures,
         firstRGBA: [UInt8],
         nextRGBA: [UInt8],
-        params: LongshotParams
+        params: LongshotParams,
+        allowConservativeHeader: Bool = false
     ) -> (headerHeight: Int, footerHeight: Int, activeBins: [Int], match: LongshotMatch)? {
         let height = firstSig.height
         let width = firstSig.width
@@ -784,6 +785,13 @@ public enum LongshotStitcher {
         )
         if staticResult.match.confident && staticResult.match.offset != 0 {
             return (staticTop, staticBottom, activeBins, staticResult.match)
+        }
+        // A newly pinned navigation bar need not resemble either earlier row at its new
+        // position. Its interior probe is still usable for matching an existing canvas,
+        // but must never determine which rows are removed from the initial image.
+        if allowConservativeHeader, locked.probeBottom == staticBottom,
+           locked.match.overlapRefreshRows == 0 {
+            return (locked.probeTop, staticBottom, activeBins, locked.match)
         }
         return nil
     }
@@ -1307,7 +1315,7 @@ public final class LongshotCanvas {
             bandTop: max(headerHeight, (frameHeight * 24) / 100),
             bandBottom: min(frameHeight - footerHeight, (frameHeight * 82) / 100)
         )
-        let match = LongshotStitcher.locateWithSignaturesScored(
+        var match = LongshotStitcher.locateWithSignaturesScored(
             prev: pSig,
             next: nextSig,
             fixedTop: headerHeight,
@@ -1315,6 +1323,21 @@ public final class LongshotCanvas {
             activeBins: activeBins,
             params: params
         ).match
+
+        // Navigation can become sticky after the first scroll (e.g. below a large hero image).
+        // Re-measure the occluded top for matching only; keep the original canvas bounds so
+        // the navigation appears once and already captured document rows are not discarded.
+        if !match.confident,
+           let discovered = LongshotStitcher.discoverInitialStep(
+               firstSig: pSig, nextSig: nextSig, firstRGBA: prevFrame, nextRGBA: rgba, params: params,
+               allowConservativeHeader: true
+           ), discovered.headerHeight > headerHeight {
+            match = LongshotStitcher.locateWithSignaturesScored(
+                prev: pSig, next: nextSig,
+                fixedTop: discovered.headerHeight, fixedBottom: footerHeight,
+                activeBins: discovered.activeBins, params: params
+            ).match
+        }
 
         // Never append unaligned full frames on failure! Preserve `prevFrame` so the settled next frame aligns cleanly.
         guard match.confident else {

@@ -22,7 +22,7 @@
 
 - **Zero-Jitter Instant Screen Freeze & Isolated Window Capture (`⌃A` / `⌃S` / `Space`)**
   - Freezes the screen instantly at original brightness (`⌃A`) without dimming flash or scaling jitter; equipped with an `11×11` optical pixel loupe, live dimension readout, and `#HEX` / `RGB` color picker (`C` / `⇧C`).
-  - **Isolated Window Capture**: Trigger via menu bar, global shortcut `⌃S`, or press **`Space`** before dragging a selection. Powered by `ScreenCaptureKit` (`desktopIndependentWindow`), it **captures the target window cleanly even when partially occluded by other windows**, preserving transparent rounded corners and native macOS drop shadows (`⌥`+Click or Settings toggle for shadowless capture; `Tab` cycles through overlapping windows).
+  - **Isolated Window Capture**: Trigger via menu bar, global shortcut `⌃S`, or press **`Space`** before dragging a selection. Powered by `ScreenCaptureKit` (`desktopIndependentWindow`), it **captures the target window cleanly even when partially occluded by other windows**, preserving its exact bounds and transparent rounded corners without extra shadow padding (`Tab` cycles through overlapping windows).
 - **Bundled `pngquant + oxipng` Smart Lossless Compression (On by Default)**
   - Ships standalone `pngquant --speed 1` and `oxipng -o max --strip safe` binaries inside the app bundle—zero CLI setup required.
   - Shrinks typical `1.2 MB` Retina screenshots down to `0.3–0.4 MB` (`60%–75%` smaller) with virtually indistinguishable visual quality across three presets (**Visually Lossless / Balanced / High Compression**).
@@ -76,7 +76,7 @@ sh scripts/install-local.sh --no-pull
 | Scope | Shortcut | Action |
 | :--- | :--- | :--- |
 | **Global** | `⌃A` | Capture Area (press `Space` before dragging to switch to Window Capture) |
-| **Global** | `⌃S` | Capture Window (`⌥`+Click toggles window shadow; `Tab` cycles stacked windows) |
+| **Global** | `⌃S` | Capture Window (`Tab` cycles stacked windows) |
 | **Global** | `⌃D` | Scrolling Capture (select region or window to auto-scroll & stitch) |
 | **Global** | `⌃F` | Capture & OCR |
 | **Global** | `⌥D` / `⌥S` | Translate Selection / Capture & Translate (macOS 15+) |
