@@ -226,8 +226,9 @@ public enum CubicCurve {
     }
 
     public static func flatten(p0: ASPoint, p1: ASPoint, p2: ASPoint, p3: ASPoint, count: Int = segments) -> [ASPoint] {
-        (0...count).map { i in
-            point(p0: p0, p1: p1, p2: p2, p3: p3, t: Double(i) / Double(count))
+        let safeCount = max(1, count)
+        return (0...safeCount).map { i in
+            point(p0: p0, p1: p1, p2: p2, p3: p3, t: Double(i) / Double(safeCount))
         }
     }
 
@@ -515,9 +516,11 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         case .arrow(let from, let c1, let c2, let to):
             kind = .arrow(from: mapPt(from), c1: mapPt(c1), c2: mapPt(c2), to: mapPt(to))
         case .text(_, let text, let fs, let ff, let bold, let italic, let mw, let mh):
+            let safeFS = max(1.0, fs.isFinite ? fs : 22.0)
             let ratio = max(0.3, newBox.height / oh)
-            let newFS = max(10.0, min(96.0, fs * ratio))
-            kind = .text(pos: ASPoint(newBox.minX, newBox.minY), text: text, fontSize: newFS, fontFamily: ff, bold: bold, italic: italic, measuredWidth: mw * (newFS / fs), measuredHeight: mh * (newFS / fs))
+            let newFS = max(10.0, min(96.0, safeFS * ratio))
+            let scale = newFS / safeFS
+            kind = .text(pos: ASPoint(newBox.minX, newBox.minY), text: text, fontSize: newFS, fontFamily: ff, bold: bold, italic: italic, measuredWidth: mw * scale, measuredHeight: mh * scale)
         case .highlight(let a, let b, let r):
             kind = .highlight(a: mapPt(a), b: mapPt(b), cornerRadius: r)
         case .blur(let a, let b, let br, let cr):

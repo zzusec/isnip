@@ -91,26 +91,43 @@ find "$app" -name '._*' -delete
 xattr -cr "$app"
 
 sign_identity=${ISNIP_SIGN_IDENTITY:-${AIRSNIP_SIGN_IDENTITY:-}}
+sign_is_developer_id=0
 if [ -z "$sign_identity" ]; then
   sign_identity=$(security find-identity -v -p codesigning 2>/dev/null \
     | awk '/"Developer ID Application: /{print $2; exit}')
+  if [ -n "$sign_identity" ]; then
+    sign_is_developer_id=1
+  fi
 fi
-if [ -z "$sign_identity" ]; then
+if [ -z "$sign_identity" ] && [ "${ISNIP_REQUIRE_DEVELOPER_ID:-0}" != "1" ]; then
   sign_identity=$(security find-identity -v -p codesigning 2>/dev/null \
     | awk '/"Apple Development: /{id=$2} END{if (id) print id}')
 fi
 if [ -z "$sign_identity" ]; then
+  if [ "${ISNIP_REQUIRE_DEVELOPER_ID:-0}" = "1" ]; then
+    echo "ERROR: Developer ID Application certificate is required for release builds" >&2
+    exit 1
+  fi
   sign_identity=-
 fi
+
+sign_item() {
+  target_path=$1
+  if [ "$sign_is_developer_id" = "1" ]; then
+    codesign --force --options runtime --timestamp --sign "$sign_identity" "$target_path"
+  else
+    codesign --force --sign "$sign_identity" "$target_path"
+  fi
+}
 
 echo "Signing iSnip.app [${target_arch}] (inside-out) with identity: ${sign_identity}" >&2
 for dylib in "$app/Contents/Frameworks"/*.dylib; do
   [ -f "$dylib" ] || continue
-  codesign --force --sign "$sign_identity" "$dylib"
+  sign_item "$dylib"
 done
 for helper in "$app/Contents/Helpers"/*; do
   [ -f "$helper" ] || continue
-  codesign --force --sign "$sign_identity" "$helper"
+  sign_item "$helper"
 done
-codesign --force --sign "$sign_identity" "$app"
+sign_item "$app"
 printf '%s\n' "$app"

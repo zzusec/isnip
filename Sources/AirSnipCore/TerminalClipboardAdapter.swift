@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum ClipboardTargetMode: String, Equatable, Sendable {
@@ -62,12 +63,17 @@ public enum TerminalClipboardPolicy {
 }
 
 public enum TerminalClipboardTempStore {
-    public static let directoryName = "isnip-clip"
+    public static let directoryName = "clip"
     public static let maxRetainedFiles = 16
     public static let maxFileAgeSeconds: TimeInterval = 24 * 60 * 60
 
+    /// User-private cache directory (`~/Library/Caches/io.zzusec.airsnip/clip`, `0700`) so temporary
+    /// screenshot PNGs are never exposed in shared `/tmp`.
     public static func defaultDirectoryURL() -> URL {
-        URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Caches", isDirectory: true)
+        return caches
+            .appendingPathComponent("io.zzusec.airsnip", isDirectory: true)
             .appendingPathComponent(directoryName, isDirectory: true)
     }
 
@@ -78,7 +84,7 @@ public enum TerminalClipboardTempStore {
         now: Date = Date()
     ) throws -> URL {
         let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try ensurePrivateDirectory(directory)
 
         let targetURL: URL
         if let existingURL {
@@ -98,8 +104,34 @@ public enum TerminalClipboardTempStore {
         }
 
         try data.write(to: targetURL, options: .atomic)
+        _ = chmod(targetURL.path, 0o600)
         pruneOldFiles(in: directory, keeping: targetURL, now: now)
         return targetURL
+    }
+
+    private static func ensurePrivateDirectory(_ directory: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: directory.path) {
+            let attrs = try fm.attributesOfItem(atPath: directory.path)
+            if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                throw NSError(domain: "iSnip.Clipboard", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Refusing to write temporary screenshot into a symlinked directory"
+                ])
+            }
+            if let ownerID = attrs[.ownerAccountID] as? NSNumber, ownerID.uint32Value != getuid() {
+                throw NSError(domain: "iSnip.Clipboard", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Refusing to write temporary screenshot into a directory owned by another user"
+                ])
+            }
+            _ = chmod(directory.path, 0o700)
+        } else {
+            try fm.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            _ = chmod(directory.path, 0o700)
+        }
     }
 
     public static func pruneOldFiles(

@@ -46,7 +46,12 @@ public enum ScreenCaptureService {
         let bundlePath = Bundle.main.bundleURL.path
         let script = """
         pid="$1"; app="$2"; shift 2
-        while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+        i=0
+        while kill -0 "$pid" 2>/dev/null; do
+          i=$((i + 1))
+          [ "$i" -ge 150 ] && break
+          sleep 0.1
+        done
         if [ "$#" -gt 0 ]; then
           open "$app" --args "$@"
         else
@@ -56,6 +61,9 @@ public enum ScreenCaptureService {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = ["-c", script, "relaunch", "\(pid)", bundlePath] + extraArguments
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try? proc.run()
         NSApp.terminate(nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -64,14 +72,23 @@ public enum ScreenCaptureService {
     }
 
     public static func resetScreenCapturePermissionAndRelaunch() {
-        if let bundleID = Bundle.main.bundleIdentifier {
-            let reset = Process()
-            reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            reset.arguments = ["reset", "ScreenCapture", bundleID]
-            try? reset.run()
-            reset.waitUntilExit()
+        let bundleID = Bundle.main.bundleIdentifier
+        Task.detached(priority: .userInitiated) {
+            if let bundleID {
+                let reset = Process()
+                reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                reset.arguments = ["reset", "ScreenCapture", bundleID]
+                reset.standardInput = FileHandle.nullDevice
+                reset.standardOutput = FileHandle.nullDevice
+                reset.standardError = FileHandle.nullDevice
+                if (try? reset.run()) != nil {
+                    reset.waitUntilExit()
+                }
+            }
+            await MainActor.run {
+                relaunchApplication(extraArguments: ["--request-screen-capture"])
+            }
         }
-        relaunchApplication(extraArguments: ["--request-screen-capture"])
     }
 
     public static func showPermissionGuidanceAlert(error: Error? = nil) {
@@ -506,7 +523,8 @@ public enum OutputService {
         }
         if let nsImg = NSImage(contentsOf: url) {
             var rect = NSRect(origin: .zero, size: nsImg.size)
-            if let cg = nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+            if let cg = nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+               cg.width > 0 && cg.height > 0 {
                 return cg
             }
         }
@@ -563,6 +581,15 @@ public enum OutputService {
         return candidate
     }
 
+    private nonisolated static func fileFingerprint(at url: URL) -> (size: Int, mtime: Date)? {
+        guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = vals.fileSize,
+              let mtime = vals.contentModificationDate else {
+            return nil
+        }
+        return (size, mtime)
+    }
+
     private static func writeEncodedImage(
         _ cgImage: CGImage,
         to url: URL,
@@ -579,8 +606,9 @@ public enum OutputService {
             let rawPngData = try ImageEncoder.encode(cgImage, format: .png, scale: effectiveScale)
             try rawPngData.write(to: url, options: .atomic)
             let savedURL = url
+            var expectedFingerprint = fileFingerprint(at: savedURL)
 
-            // Phase 1 & 2 in background: atomic `pngquant --speed 1` write followed by atomic `oxipng -o max` write
+            // Phase 1 & 2 in background: only overwrite if the user has not deleted or edited the file in the meantime.
             Task.detached(priority: .userInitiated) {
                 let stage1 = PngSmartCompressor.compress(
                     rawPngData,
@@ -588,7 +616,13 @@ public enum OutputService {
                     mode: .fastQuantizeOnly
                 )
                 if stage1.compressedBytes < rawPngData.count {
+                    guard let current = fileFingerprint(at: savedURL),
+                          let expected = expectedFingerprint,
+                          current.size == expected.size && current.mtime == expected.mtime else {
+                        return
+                    }
                     try? stage1.data.write(to: savedURL, options: .atomic)
+                    expectedFingerprint = fileFingerprint(at: savedURL)
                 }
                 let finalRes = PngSmartCompressor.optimizeWithOxipng(
                     stage1.data,
@@ -597,6 +631,11 @@ public enum OutputService {
                     oxipngMax: true
                 )
                 if finalRes.compressedBytes < stage1.compressedBytes {
+                    guard let current = fileFingerprint(at: savedURL),
+                          let expected = expectedFingerprint,
+                          current.size == expected.size && current.mtime == expected.mtime else {
+                        return
+                    }
                     try? finalRes.data.write(to: savedURL, options: .atomic)
                 }
                 await MainActor.run {
@@ -862,8 +901,25 @@ public final class GlobalHotkeyManager {
     public static var shared: GlobalHotkeyManager? { sharedInstance }
 
     public init() {
-        Self.sharedInstance = self
-        installCarbonHandler()
+        if Self.sharedInstance == nil {
+            Self.sharedInstance = self
+            installCarbonHandler()
+        }
+    }
+
+    deinit {
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        for ref in transientHotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        if let mon = mouseMonitor {
+            NSEvent.removeMonitor(mon)
+        }
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+        }
     }
 
     private func installCarbonHandler() {
@@ -962,11 +1018,11 @@ public final class GlobalHotkeyManager {
                 boundMouseActions[mb] = action
                 continue
             }
-            guard let kc = binding.keyCode else { continue }
+            guard let kc = binding.keyCode, (0...0xFFFF).contains(kc), let carbonKeyCode = UInt32(exactly: kc) else { continue }
             let hkID = EventHotKeyID(signature: signature, id: action.rawValue)
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(
-                UInt32(kc),
+                carbonKeyCode,
                 binding.modifiers.carbonFlags,
                 hkID,
                 GetApplicationEventTarget(),
@@ -1066,7 +1122,7 @@ public struct UpdateReleaseInfo: Equatable, Sendable {
 
 public enum UpdateChecker {
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.19"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.20"
     }
 
     public static var releaseRepo: String {
@@ -1096,9 +1152,12 @@ public enum UpdateChecker {
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tag = json["tag_name"] as? String,
                   let htmlStr = json["html_url"] as? String,
-                  let htmlURL = URL(string: htmlStr) else {
+                  let parsedHTMLURL = URL(string: htmlStr) else {
                 return .success(nil)
             }
+            let safeHTMLURL = ReleaseAssetSelector.isTrustedHTTPSDownloadURL(parsedHTMLURL)
+                ? parsedHTMLURL
+                : URL(string: "https://github.com/\(releaseRepo)/releases")!
             let remoteVer = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
             guard isVersionNewer(remoteVer, than: currentVersion) else {
                 return .success(nil)
@@ -1117,7 +1176,7 @@ public enum UpdateChecker {
             }
             return .success(UpdateReleaseInfo(
                 version: remoteVer,
-                htmlURL: htmlURL,
+                htmlURL: safeHTMLURL,
                 downloadURL: otaBundle.dmgURL,
                 zipURL: otaBundle.zipURL,
                 zipSHA256URL: otaBundle.zipSHA256URL,
@@ -1129,15 +1188,28 @@ public enum UpdateChecker {
     }
 
     public static func isVersionNewer(_ candidate: String, than current: String) -> Bool {
-        let a = candidate.split(separator: ".").compactMap { Int($0) }
-        let b = current.split(separator: ".").compactMap { Int($0) }
-        let n = max(a.count, b.count)
+        func splitSemVer(_ raw: String) -> (core: [Int], prerelease: String?) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
+            let parts = stripped.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            let core = parts[0].split(separator: ".").map { Int($0) ?? 0 }
+            let pre = parts.count > 1 && !parts[1].isEmpty ? String(parts[1]) : nil
+            return (core, pre)
+        }
+        let a = splitSemVer(candidate)
+        let b = splitSemVer(current)
+        let n = max(a.core.count, b.core.count)
         for i in 0..<n {
-            let va = i < a.count ? a[i] : 0
-            let vb = i < b.count ? b[i] : 0
+            let va = i < a.core.count ? a.core[i] : 0
+            let vb = i < b.core.count ? b.core[i] : 0
             if va != vb { return va > vb }
         }
-        return false
+        // Same numeric core: stable release > prerelease; ignore prerelease when already on stable.
+        switch (a.prerelease, b.prerelease) {
+        case (nil, .some): return true
+        case (.some, nil), (nil, nil): return false
+        case (.some(let pa), .some(let pb)): return pa.compare(pb, options: .numeric) == .orderedDescending
+        }
     }
 }
 
@@ -1253,8 +1325,9 @@ public enum ToastHUD {
         }
         activeWindow = panel
 
+        let safeDuration = duration.isFinite ? max(0.2, min(15.0, duration)) : 1.45
         dismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(safeDuration * 1_000_000_000))
             guard !Task.isCancelled else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
@@ -1263,6 +1336,10 @@ public enum ToastHUD {
             }, completionHandler: {
                 Task { @MainActor in
                     panel.orderOut(nil)
+                    if activeWindow === panel {
+                        panel.contentView = nil
+                        activeWindow = nil
+                    }
                 }
             })
         }

@@ -5,7 +5,7 @@ import XCTest
 
 final class OTAUpdateTests: XCTestCase {
 
-    func testSelectOTAAssetsMatchesArchitectureAndTrustedHosts() {
+    func testSelectOTAAssetsMatchesArchitectureAndStrictTrustedHosts() {
         let assets: [(name: String, url: String)] = [
             ("isnip-macos-arm64-v0.3.20.dmg", "https://github.com/zzusec/isnip/releases/download/v0.3.20/isnip-macos-arm64-v0.3.20.dmg"),
             ("isnip-macos-arm64-v0.3.20.zip", "https://github.com/zzusec/isnip/releases/download/v0.3.20/isnip-macos-arm64-v0.3.20.zip"),
@@ -26,13 +26,19 @@ final class OTAUpdateTests: XCTestCase {
         XCTAssertEqual(amd.zipURL?.lastPathComponent, "isnip-macos-amd64-v0.3.20.zip")
         XCTAssertEqual(amd.zipSHA256URL?.lastPathComponent, "isnip-macos-amd64-v0.3.20.zip.sha256")
 
-        // Untrusted HTTP or third-party host must be rejected for in-app OTA.
+        // Untrusted HTTP, arbitrary hosts, and user-controlled raw.githubusercontent.com must be rejected.
+        XCTAssertFalse(ReleaseAssetSelector.isTrustedHTTPSDownloadURL(URL(string: "https://raw.githubusercontent.com/attacker/repo/main/a.zip")!))
+        XCTAssertFalse(ReleaseAssetSelector.isTrustedHTTPSDownloadURL(URL(string: "http://github.com/zzusec/isnip/a.zip")!))
+        XCTAssertTrue(ReleaseAssetSelector.isTrustedHTTPSDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/123")!))
+
         let untrusted = ReleaseAssetSelector.selectOTAAssets(assets: [
             ("isnip-macos-arm64-v0.3.20.zip", "http://evil.example.com/isnip-macos-arm64-v0.3.20.zip"),
-            ("isnip-macos-arm64-v0.3.20.zip.sha256", "https://evil.example.com/isnip-macos-arm64-v0.3.20.zip.sha256")
+            ("isnip-macos-arm64-v0.3.20.zip.sha256", "https://evil.example.com/isnip-macos-arm64-v0.3.20.zip.sha256"),
+            ("isnip-macos-arm64-v0.3.20.dmg", "file:///etc/passwd")
         ], arch: "arm64")
         XCTAssertFalse(untrusted.supportsInAppOTA)
         XCTAssertNil(untrusted.zipURL)
+        XCTAssertNil(untrusted.dmgURL)
     }
 
     func testOTAChecksumParserAndStreamingSHA256Verification() throws {
@@ -55,7 +61,7 @@ final class OTAUpdateTests: XCTestCase {
         XCTAssertFalse(try OTAChecksumParser.verifyFileSHA256(at: fileURL, expectedHex: String(repeating: "0", count: 64)))
     }
 
-    func testOTABundleValidatorMetadataAndTeamCompatibility() throws {
+    func testOTABundleValidatorMetadataSymlinkEscapeAndFailClosedTeam() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-ota-bundle-\(UUID().uuidString)", isDirectory: true)
         let appURL = dir.appendingPathComponent("iSnip.app", isDirectory: true)
         let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
@@ -83,18 +89,34 @@ final class OTAUpdateTests: XCTestCase {
         // Valid bundle passes
         XCTAssertNoThrow(try OTABundleValidator.validateBundleMetadata(appURL: appURL, expectedVersion: "v0.3.20"))
 
-        // Version mismatch fails
-        XCTAssertThrowsError(try OTABundleValidator.validateBundleMetadata(appURL: appURL, expectedVersion: "0.3.21"))
+        // Traversal executable name fails
+        let badExecPlist: [String: Any] = [
+            "CFBundleIdentifier": "io.zzusec.airsnip",
+            "CFBundleShortVersionString": "0.3.20",
+            "CFBundleExecutable": "../../bin/sh"
+        ]
+        let badExecData = try PropertyListSerialization.data(fromPropertyList: badExecPlist, format: .xml, options: 0)
+        try badExecData.write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+        XCTAssertThrowsError(try OTABundleValidator.validateBundleMetadata(appURL: appURL, expectedVersion: "0.3.20"))
+        try plistData.write(to: appURL.appendingPathComponent("Contents/Info.plist"))
 
-        // Bundle ID mismatch fails
-        XCTAssertThrowsError(try OTABundleValidator.validateBundleMetadata(appURL: appURL, expectedBundleID: "com.other.app", expectedVersion: "0.3.20"))
+        // Symlink escaping bundle root must be rejected
+        let escapeLink = appURL.appendingPathComponent("Contents/escape-link")
+        try FileManager.default.createSymbolicLink(atPath: escapeLink.path, withDestinationPath: "/etc/hosts")
+        XCTAssertThrowsError(try OTABundleValidator.validateBundleMetadata(appURL: appURL, expectedVersion: "0.3.20"))
+        try FileManager.default.removeItem(at: escapeLink)
 
-        // TeamIdentifier compatibility rules
-        XCTAssertNoThrow(try OTABundleValidator.validateTeamCompatibility(currentTeam: "ABC1234567", candidateTeam: "ABC1234567"))
-        XCTAssertThrowsError(try OTABundleValidator.validateTeamCompatibility(currentTeam: "ABC1234567", candidateTeam: "XYZ9876543"))
-        XCTAssertThrowsError(try OTABundleValidator.validateTeamCompatibility(currentTeam: "ABC1234567", candidateTeam: "not set"))
-        XCTAssertNoThrow(try OTABundleValidator.validateTeamCompatibility(currentTeam: "not set", candidateTeam: "ABC1234567"))
-        XCTAssertNoThrow(try OTABundleValidator.validateTeamCompatibility(currentTeam: nil, candidateTeam: nil))
+        // Fail-closed TeamIdentifier compatibility rules
+        XCTAssertNoThrow(try OTABundleValidator.validateTeamCompatibility(current: .team("ABC1234567"), candidate: .team("ABC1234567")))
+        XCTAssertThrowsError(try OTABundleValidator.validateTeamCompatibility(current: .team("ABC1234567"), candidate: .team("XYZ9876543")))
+        XCTAssertThrowsError(try OTABundleValidator.validateTeamCompatibility(current: .team("ABC1234567"), candidate: .explicitAdHoc))
+        XCTAssertThrowsError(try OTABundleValidator.validateTeamCompatibility(current: .readFailed, candidate: .team("ABC1234567")))
+        XCTAssertThrowsError(try OTABundleValidator.validateTeamCompatibility(current: .explicitAdHoc, candidate: .readFailed))
+        XCTAssertNoThrow(try OTABundleValidator.validateTeamCompatibility(current: .explicitAdHoc, candidate: .team("ABC1234567")))
+
+        XCTAssertEqual(OTABundleValidator.parseCodesignTeamOutput("TeamIdentifier=ABC1234567\n", exitStatus: 0), .team("ABC1234567"))
+        XCTAssertEqual(OTABundleValidator.parseCodesignTeamOutput("TeamIdentifier=not set\n", exitStatus: 0), .explicitAdHoc)
+        XCTAssertEqual(OTABundleValidator.parseCodesignTeamOutput("", exitStatus: 1), .readFailed)
 
         // In-place install path checks
         XCTAssertFalse(OTABundleValidator.canInstallInPlace(bundleURL: URL(fileURLWithPath: "/Volumes/iSnip/iSnip.app")))

@@ -30,10 +30,7 @@ public extension ReleaseAssetSelector {
               let host = url.host?.lowercased(), !host.isEmpty else {
             return false
         }
-        if trustedDownloadHosts.contains(host) {
-            return true
-        }
-        return host.hasSuffix(".githubusercontent.com")
+        return trustedDownloadHosts.contains(host)
     }
 
     static func selectOTAAssets(
@@ -41,6 +38,7 @@ public extension ReleaseAssetSelector {
         arch: String = currentArchTag
     ) -> OTAUpdateAssetBundle {
         let dmgURL = selectDownloadURL(assets: assets, arch: arch)
+            .flatMap { isTrustedHTTPSDownloadURL($0) ? $0 : nil }
         let normalized = arch.lowercased()
         let zipAssets = assets.filter { $0.name.lowercased().hasSuffix(".zip") }
 
@@ -116,11 +114,20 @@ public enum OTAChecksumParser {
     }
 }
 
+public enum OTATeamIdentifierStatus: Equatable, Sendable {
+    case team(String)
+    case explicitAdHoc
+    case readFailed
+}
+
 public enum OTABundleInspectionError: Error, LocalizedError, Equatable, Sendable {
     case missingInfoPlist
     case bundleIdentifierMismatch(expected: String, actual: String)
     case versionMismatch(expected: String, actual: String)
+    case invalidExecutableName(String)
     case missingExecutable(String)
+    case unsafeSymlinkEscape(String)
+    case teamInspectionFailed
     case teamIdentifierMismatch(current: String, candidate: String)
 
     public var errorDescription: String? {
@@ -131,8 +138,14 @@ public enum OTABundleInspectionError: Error, LocalizedError, Equatable, Sendable
             return L10n.tr("更新包应用标识不匹配（期望 \(expected)，实际 \(actual)）。", "Bundle identifier mismatch (expected \(expected), got \(actual)).")
         case .versionMismatch(let expected, let actual):
             return L10n.tr("更新包版本号不匹配（期望 \(expected)，实际 \(actual)）。", "Bundle version mismatch (expected \(expected), got \(actual)).")
+        case .invalidExecutableName(let name):
+            return L10n.tr("更新包主程序名称非法（\(name)），已中止安装。", "Invalid executable name (\(name)) in update bundle.")
         case .missingExecutable(let name):
             return L10n.tr("更新包缺少主程序 \(name)。", "Update bundle is missing executable \(name).")
+        case .unsafeSymlinkEscape(let path):
+            return L10n.tr("更新包包含越界符号链接（\(path)），已中止安装。", "Update bundle contains an unsafe symlink (\(path)).")
+        case .teamInspectionFailed:
+            return L10n.tr("无法验证当前应用签名团队信息，为保证安全已中止更新。", "Unable to verify current app code signing team; update aborted for safety.")
         case .teamIdentifierMismatch(let current, let candidate):
             return L10n.tr("更新包签名团队不匹配（当前 \(current)，新版 \(candidate)），为保护权限与安全已中止更新。", "Code signing team mismatch (current \(current), new \(candidate)). Update aborted for safety.")
         }
@@ -155,12 +168,41 @@ public enum OTABundleValidator {
         return FileManager.default.isWritableFile(atPath: parent.path)
     }
 
-    /// Validates that a newly extracted `.app` bundle has matching bundle ID, version, and executable.
+    /// Rejects symlinked bundle roots and any symlink inside the extracted bundle pointing outside it.
+    public static func validateExtractedBundleTree(appURL: URL) throws {
+        let fm = FileManager.default
+        let rootAttrs = try fm.attributesOfItem(atPath: appURL.path)
+        if (rootAttrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            throw OTABundleInspectionError.unsafeSymlinkEscape(appURL.lastPathComponent)
+        }
+        let canonicalRoot = appURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: appURL,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+        for case let itemURL as URL in enumerator {
+            let values = try? itemURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            guard values?.isSymbolicLink == true else { continue }
+            let resolved = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolved != canonicalRoot && !resolved.hasPrefix(rootPrefix) {
+                throw OTABundleInspectionError.unsafeSymlinkEscape(itemURL.lastPathComponent)
+            }
+        }
+    }
+
+    /// Validates that a newly extracted `.app` bundle has matching bundle ID, version, safe executable name, and executable file.
     public static func validateBundleMetadata(
         appURL: URL,
         expectedBundleID: String = "io.zzusec.airsnip",
         expectedVersion: String? = nil
     ) throws {
+        try validateExtractedBundleTree(appURL: appURL)
+
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
@@ -178,36 +220,63 @@ public enum OTABundleValidator {
             }
         }
         let execName = (dict["CFBundleExecutable"] as? String) ?? "iSnip"
+        guard !execName.isEmpty,
+              !execName.contains("/"),
+              !execName.contains("\\"),
+              execName != ".",
+              execName != "..",
+              !execName.contains("..") else {
+            throw OTABundleInspectionError.invalidExecutableName(execName)
+        }
         let execURL = appURL.appendingPathComponent("Contents/MacOS/\(execName)")
         guard FileManager.default.isExecutableFile(atPath: execURL.path) else {
             throw OTABundleInspectionError.missingExecutable(execName)
         }
     }
 
-    /// Ensures signed installs only accept updates signed by the same Apple TeamIdentifier
-    /// (preventing tampering and preserving macOS Screen Recording / Accessibility TCC grants).
-    public static func validateTeamCompatibility(currentTeam: String?, candidateTeam: String?) throws {
-        let normCurrent = normalizeTeam(currentTeam)
-        let normCandidate = normalizeTeam(candidateTeam)
-        guard let normCurrent else {
-            // Current build is ad-hoc / unsigned: accept any valid signature.
-            return
-        }
-        guard let normCandidate, normCurrent == normCandidate else {
-            throw OTABundleInspectionError.teamIdentifierMismatch(
-                current: normCurrent,
-                candidate: normCandidate ?? "none"
-            )
+    /// Fail-closed TeamIdentifier verification:
+    /// - If inspecting the running bundle failed, abort rather than silently allowing arbitrary signatures.
+    /// - If the running bundle has a TeamIdentifier, the candidate must carry the exact same TeamIdentifier.
+    /// - Only an explicitly verified ad-hoc running bundle (`TeamIdentifier=not set`) may accept another valid signature.
+    public static func validateTeamCompatibility(
+        current: OTATeamIdentifierStatus,
+        candidate: OTATeamIdentifierStatus
+    ) throws {
+        switch current {
+        case .readFailed:
+            throw OTABundleInspectionError.teamInspectionFailed
+        case .explicitAdHoc:
+            switch candidate {
+            case .readFailed:
+                throw OTABundleInspectionError.teamInspectionFailed
+            case .explicitAdHoc, .team:
+                return
+            }
+        case .team(let currentTeam):
+            switch candidate {
+            case .team(let candidateTeam) where candidateTeam == currentTeam:
+                return
+            case .team(let candidateTeam):
+                throw OTABundleInspectionError.teamIdentifierMismatch(current: currentTeam, candidate: candidateTeam)
+            case .explicitAdHoc:
+                throw OTABundleInspectionError.teamIdentifierMismatch(current: currentTeam, candidate: "not set")
+            case .readFailed:
+                throw OTABundleInspectionError.teamInspectionFailed
+            }
         }
     }
 
-    private static func normalizeTeam(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty,
-              trimmed.lowercased() != "not set" else {
-            return nil
+    public static func parseCodesignTeamOutput(_ stderrText: String, exitStatus: Int32) -> OTATeamIdentifierStatus {
+        guard exitStatus == 0 else { return .readFailed }
+        for line in stderrText.split(separator: "\n") {
+            guard line.hasPrefix("TeamIdentifier=") else { continue }
+            let val = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if val.isEmpty || val.lowercased() == "not set" {
+                return .explicitAdHoc
+            }
+            return .team(val)
         }
-        return trimmed
+        return .readFailed
     }
 }
 
@@ -226,12 +295,22 @@ staged_app="$3"
 stage_root="$4"
 should_relaunch="$5"
 
+cleanup() {
+  rm -rf "$stage_root" 2>/dev/null || true
+}
+
+if [ ! -d "$staged_app" ] || [ -L "$staged_app" ]; then
+  cleanup
+  exit 2
+fi
+
 if [ "$old_pid" -gt 0 ] 2>/dev/null; then
   i=0
   while kill -0 "$old_pid" 2>/dev/null; do
     i=$((i + 1))
     if [ "$i" -ge 150 ]; then
-      break
+      cleanup
+      exit 3
     fi
     sleep 0.1
   done
@@ -240,10 +319,6 @@ fi
 parent_dir=$(dirname "$target_app")
 base_name=$(basename "$target_app")
 backup_app="${parent_dir}/.${base_name}.ota-backup.$$"
-
-cleanup() {
-  rm -rf "$stage_root" 2>/dev/null || true
-}
 
 if [ -e "$target_app" ]; then
   mv "$target_app" "$backup_app"

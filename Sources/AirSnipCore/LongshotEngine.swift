@@ -224,6 +224,70 @@ struct RowSignatures: Sendable {
         return matchedDiffSum8 <= matchedCount * 44
     }
 
+    /// Combined single-pass perceptual match + mean RGB diff across `bins` (avoids redundant bin loops in shift search).
+    @inline(__always)
+    func rowMatchAndDiff(rowA: Int, other: RowSignatures, rowB: Int, bins: [Int]) -> (matched: Bool, diff: Double) {
+        let count = bins.count
+        guard count > 0 else { return (false, 255.0) }
+        let baseA = rowA * binCount * 4
+        let baseB = rowB * other.binCount * 4
+
+        let binRGBTol8 = 216
+        let binEdgeTol8 = 96
+
+        let refA0 = baseA + bins[0] * 4
+        let refA1 = baseA + bins[count - 1] * 4
+        let bgR = (Int(data[refA0]) + Int(data[refA1])) / 2
+        let bgG = (Int(data[refA0 + 1]) + Int(data[refA1 + 1])) / 2
+        let bgB = (Int(data[refA0 + 2]) + Int(data[refA1 + 2])) / 2
+
+        var outlierBins = 0
+        var structuredMatchingBins = 0
+        var matchedDiffSum8 = 0
+        var totalDiffSum8 = 0
+        let hardMaxOutliers = count >= 16 ? max(1, count / 12) : 0
+
+        for b in bins {
+            let ia = baseA + b * 4
+            let ib = baseB + b * 4
+            let dr = abs(Int(data[ia]) - Int(other.data[ib]))
+            let dg = abs(Int(data[ia + 1]) - Int(other.data[ib + 1]))
+            let db = abs(Int(data[ia + 2]) - Int(other.data[ib + 2]))
+            let de = abs(Int(data[ia + 3]) - Int(other.data[ib + 3]))
+            let rgbDiff = dr + dg + db
+            totalDiffSum8 += rgbDiff
+
+            if rgbDiff <= binRGBTol8 && de <= binEdgeTol8 {
+                matchedDiffSum8 += rgbDiff
+                let dev = abs(Int(data[ia]) - bgR) + abs(Int(data[ia + 1]) - bgG) + abs(Int(data[ia + 2]) - bgB)
+                if dev > 64 || data[ia + 3] > 24 {
+                    structuredMatchingBins += 1
+                }
+            } else {
+                outlierBins += 1
+            }
+        }
+
+        let avgDiff = Double(totalDiffSum8) / Double(count * 24)
+        if outlierBins > hardMaxOutliers {
+            return (false, avgDiff)
+        }
+        if outlierBins > 0 && structuredMatchingBins < 3 {
+            return (false, avgDiff)
+        }
+        let matchedCount = max(1, count - outlierBins)
+        return (matchedDiffSum8 <= matchedCount * 44, avgDiff)
+    }
+
+    func verticalFeatureFlags(bins: [Int]) -> [Bool] {
+        var flags = [Bool](repeating: false, count: height)
+        guard height > 1, !bins.isEmpty else { return flags }
+        for y in 1..<height {
+            flags[y] = isVerticalFeature(row: y, bins: bins)
+        }
+        return flags
+    }
+
     /// True if row `y` differs perceptually from row `y - 1` in at least one active bin (marks text/UI edges vs uniform background).
     @inline(__always)
     func isVerticalFeature(row y: Int, bins: [Int]) -> Bool {
@@ -322,6 +386,11 @@ public enum LongshotStitcher {
         endX: Int? = nil
     ) -> [UInt64] {
         guard width > 0, height > 0 else { return [] }
+        let (pixels, ov1) = width.multipliedReportingOverflow(by: height)
+        guard !ov1 else { return [] }
+        let (requiredBytes, ov2) = pixels.multipliedReportingOverflow(by: 4)
+        guard !ov2, rgba.count >= requiredBytes else { return [] }
+
         let stride = width * 4
         let margin = defaultHorizontalMargin(forWidth: width)
         let x0 = max(0, min(width - 1, startX ?? margin))
@@ -347,10 +416,16 @@ public enum LongshotStitcher {
         startX: Int,
         endX: Int
     ) -> Bool {
-        guard rowCount > 0, endX > startX else { return false }
-        let stride = width * 4
+        guard width > 0, startRow >= 0, rowCount > 0, startX >= 0, endX > startX, endX <= width else { return false }
+        let (stride, ov0) = width.multipliedReportingOverflow(by: 4)
+        let (lastRow, ov1) = startRow.addingReportingOverflow(rowCount - 1)
+        guard !ov0, !ov1, lastRow >= 0 else { return false }
+        let (lastRowBase, ov2) = lastRow.multipliedReportingOverflow(by: stride)
+        let (maxByteIdx, ov3) = lastRowBase.addingReportingOverflow((endX - 1) * 4 + 2)
+        guard !ov2, !ov3, maxByteIdx < rgba.count else { return false }
+
         let firstIdx = startRow * stride + startX * 4
-        guard firstIdx + 2 < rgba.count else { return false }
+        guard firstIdx >= 0, firstIdx + 2 < rgba.count else { return false }
         let r0 = Int(rgba[firstIdx])
         let g0 = Int(rgba[firstIdx + 1])
         let b0 = Int(rgba[firstIdx + 2])
@@ -980,6 +1055,8 @@ public enum LongshotStitcher {
         guard ch >= 80 else { return nil }
         let strictTotal = max(0.90, min(0.96, minRatio + 0.04))
         let strictFeat = max(0.84, min(0.94, minRatio))
+        let prevFeat = prev.verticalFeatureFlags(bins: bins)
+        let nextFeat = next.verticalFeatureFlags(bins: bins)
         var best: (shift: Int, refreshRows: Int, score: Double)?
 
         for s in 1...maxShift {
@@ -1007,10 +1084,10 @@ public enum LongshotStitcher {
             for i in 0..<anchorLen {
                 let pIdx = ct + i + s
                 let nIdx = ct + i
-                let equal = prev.rowsMatch(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
+                let (equal, diff) = prev.rowMatchAndDiff(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
                 if equal { matches += 1 }
-                diffSum += prev.rowDiff(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
-                if i > 0 && (prev.isVerticalFeature(row: pIdx, bins: bins) || next.isVerticalFeature(row: nIdx, bins: bins)) {
+                diffSum += diff
+                if i > 0 && (prevFeat[pIdx] || nextFeat[nIdx]) {
                     featTotal += 1
                     if equal { featMatches += 1 }
                 }
@@ -1047,6 +1124,8 @@ public enum LongshotStitcher {
         up: Bool
     ) -> (shift: Int, score: Double)? {
         let minFeatureRatio = max(0.70, minRatio - 0.14)
+        let prevFeat = prev.verticalFeatureFlags(bins: bins)
+        let nextFeat = next.verticalFeatureFlags(bins: bins)
         var best: (shift: Int, score: Double)?
 
         for s in 1...maxShift {
@@ -1076,10 +1155,10 @@ public enum LongshotStitcher {
             for i in 0..<overlap {
                 let pIdx = up ? (ct + i) : (ct + i + s)
                 let nIdx = up ? (ct + i + s) : (ct + i)
-                let equal = prev.rowsMatch(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
+                let (equal, diff) = prev.rowMatchAndDiff(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
                 if equal { matches += 1 }
-                diffSum += prev.rowDiff(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
-                if i > 0 && (prev.isVerticalFeature(row: pIdx, bins: bins) || next.isVerticalFeature(row: nIdx, bins: bins)) {
+                diffSum += diff
+                if i > 0 && (prevFeat[pIdx] || nextFeat[nIdx]) {
                     featTotal += 1
                     if equal { featMatches += 1 }
                 }
@@ -1142,13 +1221,14 @@ public final class LongshotCanvas {
     private var footerBytes: [UInt8] = []
     public private(set) var footerHeight: Int = 0
 
-    /// Deque-like row chunks: prepended rows in reverse order + appended rows in forward order
-    private var topRowsData: [UInt8] = []
+    /// Prepended chunks stored in push order (latest chunk at the top of output) so upward scrolling is O(1) amortized.
+    private var topChunks: [[UInt8]] = []
     private var topRowCount: Int = 0
     private var bottomRowsData: [UInt8] = []
     private var bottomRowCount: Int = 0
     private var viewportOffset = 0
 
+    private static let maxFooterSnapshots = 20
     private var segments: [(prepended: Bool, rows: Int, prevFooter: [UInt8]?)] = []
 
     public init(width: Int, frameHeight: Int, params: LongshotParams = LongshotParams(), maxHeight: Int = 30000) {
@@ -1176,7 +1256,7 @@ public final class LongshotCanvas {
         footerBytes = []
         headerHeight = 0
         footerHeight = 0
-        topRowsData = []
+        topChunks = []
         bottomRowsData = []
         topRowCount = 0
         bottomRowCount = 0
@@ -1399,8 +1479,7 @@ public final class LongshotCanvas {
         var sliceBytes = Array(rgba[(startRow * stride)..<((startRow + rows) * stride)])
         var savedPrevFooter: [UInt8]? = nil
         if prepended {
-            sliceBytes.append(contentsOf: topRowsData)
-            topRowsData = sliceBytes
+            topChunks.append(sliceBytes)
             topRowCount += rows
         } else {
             applySidebarExtrusionIfNeeded(to: &sliceBytes, rowCount: rows)
@@ -1425,6 +1504,10 @@ public final class LongshotCanvas {
             }
         }
         segments.append((prepended: prepended, rows: rows, prevFooter: savedPrevFooter))
+        if segments.count > Self.maxFooterSnapshots {
+            let evictIdx = segments.count - 1 - Self.maxFooterSnapshots
+            segments[evictIdx].prevFooter = nil
+        }
         prevFrame = rgba
         prevSignatures = nextSig
         return totalHeight >= maxHeight ? .limitReached : .appended(offset: match.offset, rows: rows)
@@ -1450,8 +1533,7 @@ public final class LongshotCanvas {
         guard let last = segments.popLast() else { return false }
         let byteCount = last.rows * width * 4
         if last.prepended {
-            guard topRowsData.count >= byteCount else { return false }
-            topRowsData.removeFirst(byteCount)
+            guard let popped = topChunks.popLast(), popped.count == byteCount else { return false }
             topRowCount -= last.rows
         } else {
             guard bottomRowsData.count >= byteCount else { return false }
@@ -1473,7 +1555,9 @@ public final class LongshotCanvas {
         var out: [UInt8] = []
         out.reserveCapacity(totalH * width * 4)
         out.append(contentsOf: headerBytes)
-        out.append(contentsOf: topRowsData)
+        for chunk in topChunks.reversed() {
+            out.append(contentsOf: chunk)
+        }
         out.append(contentsOf: bottomRowsData)
         out.append(contentsOf: footerBytes)
         return PixelBufferRGBA(width: width, height: totalH, rgba: out)
@@ -1481,8 +1565,26 @@ public final class LongshotCanvas {
 
     public func makeThumbnail(maxWidth: Int, maxHeight: Int) -> CGImage? {
         guard width > 0, maxWidth > 0, maxHeight > 0 else { return nil }
+        let stride = width * 4
         if let first = firstFrame, contentHeight == 0 {
-            return PixelBufferRGBA(width: width, height: frameHeight, rgba: first).makeCGImage()
+            guard frameHeight > 0 else { return nil }
+            let scale = min(1.0, min(Double(maxWidth) / Double(width), Double(maxHeight) / Double(frameHeight)))
+            let tw = max(1, min(maxWidth, Int((Double(width) * scale).rounded())))
+            let th = max(1, min(maxHeight, Int((Double(frameHeight) * scale).rounded())))
+            var thumb = [UInt8](repeating: 0, count: tw * th * 4)
+            for ty in 0..<th {
+                let sy = (ty * frameHeight) / th
+                let rowBase = sy * stride
+                for tx in 0..<tw {
+                    let sx = ((tx * width) / tw) * 4
+                    let dst = (ty * tw + tx) * 4
+                    thumb[dst] = first[rowBase + sx]
+                    thumb[dst + 1] = first[rowBase + sx + 1]
+                    thumb[dst + 2] = first[rowBase + sx + 2]
+                    thumb[dst + 3] = first[rowBase + sx + 3]
+                }
+            }
+            return PixelBufferRGBA(width: tw, height: th, rgba: thumb).makeCGImage()
         }
         let totalH = headerHeight + contentHeight + footerHeight
         guard totalH > 0 else { return nil }
@@ -1491,7 +1593,6 @@ public final class LongshotCanvas {
         let tw = max(1, min(maxWidth, Int((Double(width) * scale).rounded())))
         let th = max(1, min(maxHeight, Int((Double(totalH) * scale).rounded())))
         var thumb = [UInt8](repeating: 0, count: tw * th * 4)
-        let stride = width * 4
 
         func rowSlice(_ y: Int) -> ArraySlice<UInt8>? {
             if y < headerHeight {
@@ -1500,8 +1601,16 @@ public final class LongshotCanvas {
             }
             let cy = y - headerHeight
             if cy < topRowCount {
-                let o = cy * stride
-                return topRowsData[o..<(o + stride)]
+                var rem = cy
+                for chunk in topChunks.reversed() {
+                    let chunkRows = chunk.count / stride
+                    if rem < chunkRows {
+                        let o = rem * stride
+                        return chunk[o..<(o + stride)]
+                    }
+                    rem -= chunkRows
+                }
+                return nil
             }
             let by = cy - topRowCount
             if by < bottomRowCount {

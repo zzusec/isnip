@@ -145,6 +145,9 @@ public final class OCRBubbleManager: ObservableObject {
         translationSourceLanguage = "auto"
         suppressCallback = false
         sourceImage = nil
+        rawRecognizedText = ""
+        paragraphRecognizedText = ""
+        translateAfterRecognition = false
         isRecognizing = false
         errorMessage = nil
         barcodes = []
@@ -277,6 +280,11 @@ public final class OCRBubbleManager: ObservableObject {
 
     @available(macOS 15.0, *)
     func translate(_ request: TextTranslationRequest, using session: TranslationSession) async {
+        defer {
+            if translationRequest?.id == request.id && isTranslating {
+                isTranslating = false
+            }
+        }
         guard !Task.isCancelled, translationRequest?.id == request.id else { return }
         do {
             if request.sourceLanguage != "auto",

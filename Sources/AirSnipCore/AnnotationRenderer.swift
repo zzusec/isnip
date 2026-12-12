@@ -3,7 +3,52 @@ import CoreGraphics
 import CoreText
 import AppKit
 
+private final class BlurRenderCache: @unchecked Sendable {
+    struct Key: Hashable {
+        let objectID: UUID
+        let rect: PixelRect
+        let radius: Int
+        let rawWidth: Int
+        let rawHeight: Int
+        let sampleSignature: UInt64
+    }
+
+    static let shared = BlurRenderCache()
+    private let lock = NSLock()
+    private var entries: [Key: CGImage] = [:]
+    private var order: [Key] = []
+    private let maxEntries = 32
+
+    func image(for key: Key, builder: () -> CGImage?) -> CGImage? {
+        if let hit = lock.withLock({ entries[key] }) {
+            return hit
+        }
+        guard let built = builder() else { return nil }
+        lock.withLock {
+            if entries[key] == nil {
+                order.append(key)
+            }
+            entries[key] = built
+            while order.count > maxEntries {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+        return built
+    }
+
+    func clear() {
+        lock.withLock {
+            entries.removeAll()
+            order.removeAll()
+        }
+    }
+}
+
 public enum AnnotationRenderer {
+    public static func clearBlurCache() {
+        BlurRenderCache.shared.clear()
+    }
     public static func measureText(
         _ text: String,
         fontFamily: String,
@@ -52,8 +97,14 @@ public enum AnnotationRenderer {
     ) -> CGImage? {
         let outW = rawSelection.width
         let outH = rawSelection.height
-        guard outW > 0, outH > 0 else { return nil }
-        guard let rawBuffer = PixelBufferRGBA(cgImage: rawSelection) else { return nil }
+        guard outW > 0, outH > 0, pixelScale.isFinite, pixelScale > 0 else { return nil }
+        // Only decode a full PixelBufferRGBA when at least one blur annotation needs pixel sampling.
+        let needsRawBuffer = objects.contains {
+            if case .blur = $0.kind { return true }
+            return false
+        }
+        let rawBuffer: PixelBufferRGBA? = needsRawBuffer ? PixelBufferRGBA(cgImage: rawSelection) : nil
+        if needsRawBuffer && rawBuffer == nil { return nil }
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
@@ -207,16 +258,41 @@ public enum AnnotationRenderer {
 
         case .blur(let a, let b, let blurRadius, let cornerRadius):
             let box = ASRect.between(a, b)
-            guard box.width >= 2 && box.height >= 2, let raw = rawBuffer else { break }
+            guard box.width >= 2 && box.height >= 2, pixelScale.isFinite, pixelScale > 0, let raw = rawBuffer else { break }
             let pxX = Int(((box.minX - rawOrigin.x) * pixelScale).rounded(.down))
             let pxY = Int(((box.minY - rawOrigin.y) * pixelScale).rounded(.down))
             let pxW = max(1, Int((box.width * pixelScale).rounded(.up)))
             let pxH = max(1, Int((box.height * pixelScale).rounded(.up)))
             let cropRect = PixelRect(x: pxX, y: pxY, width: pxW, height: pxH)
-            guard let sub = raw.cropped(to: cropRect) else { break }
-            let scaledRadius = max(2, Int((blurRadius * max(1.0, pixelScale * 0.65)).rounded()))
-            let blurred = BoxBlurEngine.blur(sub, radius: scaledRadius)
-            guard let blurredCG = blurred.makeCGImage() else { break }
+            let clamped = cropRect.clamped(toWidth: raw.width, height: raw.height)
+            guard !clamped.isEmpty else { break }
+
+            let safeBlurRadius = blurRadius.isFinite ? max(1.0, min(48.0, blurRadius)) : 12.0
+            let scaledRadius = max(2, min(96, Int((safeBlurRadius * max(1.0, pixelScale * 0.65)).rounded())))
+
+            let tl = raw.pixel(x: clamped.x, y: clamped.y)
+            let mid = raw.pixel(x: clamped.x + clamped.width / 2, y: clamped.y + clamped.height / 2)
+            let br = raw.pixel(x: clamped.x + clamped.width - 1, y: clamped.y + clamped.height - 1)
+            let sig: UInt64 = (UInt64(tl.r) << 40) | (UInt64(tl.g) << 32) | (UInt64(mid.r) << 24)
+                | (UInt64(mid.b) << 16) | (UInt64(br.g) << 8) | UInt64(br.a)
+            let cacheKey = BlurRenderCache.Key(
+                objectID: object.id,
+                rect: clamped,
+                radius: scaledRadius,
+                rawWidth: raw.width,
+                rawHeight: raw.height,
+                sampleSignature: sig
+            )
+            guard let blurredCG = BlurRenderCache.shared.image(for: cacheKey, builder: {
+                guard let sub = raw.cropped(to: clamped) else { return nil }
+                return BoxBlurEngine.blur(sub, radius: scaledRadius).makeCGImage()
+            }) else { break }
+
+            // Draw into the clamped destination rectangle so partially out-of-bounds blur boxes never stretch or shift.
+            let drawMinX = rawOrigin.x + Double(clamped.x) / pixelScale
+            let drawMinY = rawOrigin.y + Double(clamped.y) / pixelScale
+            let drawW = Double(clamped.width) / pixelScale
+            let drawH = Double(clamped.height) / pixelScale
 
             ctx.saveGState()
             let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
@@ -224,9 +300,9 @@ public enum AnnotationRenderer {
             ctx.addPath(clipPath)
             ctx.clip()
             // Flip locally to draw upright CGImage in top-down space
-            ctx.translateBy(x: CGFloat(box.minX), y: CGFloat(box.maxY))
+            ctx.translateBy(x: CGFloat(drawMinX), y: CGFloat(drawMinY + drawH))
             ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(blurredCG, in: CGRect(x: 0, y: 0, width: box.width, height: box.height))
+            ctx.draw(blurredCG, in: CGRect(x: 0, y: 0, width: drawW, height: drawH))
             ctx.restoreGState()
 
         case .highlight(let a, let b, let cornerRadius):

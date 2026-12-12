@@ -5,15 +5,20 @@ set -eu
 
 install_local=1
 [ -z "${ISNIP_NO_INSTALL:-${AIRSNIP_NO_INSTALL:-}}" ] || install_local=0
-rest=
+version_arg=
 for arg in "$@"; do
-  case $arg in
+  case "$arg" in
     --no-install) install_local=0 ;;
-    *) rest="$rest $arg" ;;
+    *)
+      if [ -z "$version_arg" ]; then
+        version_arg=$arg
+      else
+        echo "publish-release: 多余参数：${arg}" >&2
+        exit 2
+      fi
+      ;;
   esac
 done
-# shellcheck disable=SC2086
-set -- $rest
 
 REPO=zzusec/isnip
 
@@ -26,7 +31,7 @@ die() { echo "publish-release: $*" >&2; exit 1; }
 
 plist=Info.plist
 declared=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
-version=${1:-$declared}
+version=${version_arg:-$declared}
 version=${version#v}
 [ "$version" = "$declared" ] || die "Info.plist 是 ${declared}，要发 ${version} 请先更新 Info.plist 并提交"
 python3 - "$version" <<'PY'
@@ -56,10 +61,16 @@ if [ -z "$TOKEN" ] && command -v gh >/dev/null 2>&1; then
 fi
 [ -n "$TOKEN" ] || die "缺少 GH_TOKEN、~/.gh-release-token 或 gh 登录态"
 
-api() { curl -sS -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
-
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/isnip-publish.XXXXXX")
+chmod 700 "$scratch"
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+
+auth_cfg="$scratch/curl-auth.cfg"
+umask 077
+printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$TOKEN" > "$auth_cfg"
+umask 022
+
+api() { curl -sS -K "$auth_cfg" "$@"; }
 
 api -f "https://api.github.com/repos/$REPO" -o "$scratch/repository.json"
 python3 - "$scratch/repository.json" <<'PY'
@@ -91,11 +102,11 @@ for f in $assets; do [ -s "$dist/$f" ] || die "缺少产物 ${dist}/${f}"; done
 ) || die "本地 SHA-256 自检未通过"
 
 notes=$scratch/notes.md
-awk -v head="## macOS v$version" 'index($0, head) == 1 {f=1; next} /^## /{f=0} f' CHANGELOG.md > "$notes"
+awk -v head="## macOS v$version" '$0 == head || index($0, head " ") == 1 {f=1; next} /^## /{f=0} f' CHANGELOG.md > "$notes"
 [ -s "$notes" ] || echo "iSnip macOS v$version" > "$notes"
 
-echo "== 发布公开仓库 ${REPO} =="
-url=$(REPO="$REPO" TAG="v$version" TARGET="$sha" NOTES="$notes" TOKEN="$TOKEN" python3 - <<'PY'
+echo "== 创建草稿 Release 并上传资产到 ${REPO} =="
+release_info=$(REPO="$REPO" TAG="v$version" TARGET="$sha" NOTES="$notes" AUTH_CFG="$auth_cfg" python3 - <<'PY'
 import json, os, subprocess, sys
 
 body = {
@@ -103,12 +114,12 @@ body = {
     'name': 'iSnip macOS ' + os.environ['TAG'],
     'target_commitish': os.environ['TARGET'],
     'body': open(os.environ['NOTES']).read(),
+    'draft': True,
 }
 result = subprocess.run(
     [
         'curl', '-fsS', '-X', 'POST',
-        '-H', 'Authorization: Bearer ' + os.environ['TOKEN'],
-        '-H', 'Accept: application/vnd.github+json',
+        '-K', os.environ['AUTH_CFG'],
         'https://api.github.com/repos/%s/releases' % os.environ['REPO'],
         '-d', json.dumps(body),
     ],
@@ -116,13 +127,15 @@ result = subprocess.run(
     text=True,
 )
 if result.returncode:
-    sys.exit('创建 Release 请求失败；未更新 main')
+    sys.exit('创建草稿 Release 请求失败；未更新 main')
 data = json.loads(result.stdout)
-if 'upload_url' not in data:
-    sys.exit('创建 Release 失败：' + result.stdout[:400])
-print(data['upload_url'].split('{')[0])
+if 'upload_url' not in data or 'id' not in data:
+    sys.exit('创建草稿 Release 失败：' + result.stdout[:400])
+print(f"{data['id']} {data['upload_url'].split('{')[0]}")
 PY
 )
+release_id=$(printf '%s' "$release_info" | awk '{print $1}')
+url=$(printf '%s' "$release_info" | awk '{print $2}')
 for f in $assets; do
   case $f in
     *.sha256) ct=text/plain ;;
@@ -131,6 +144,9 @@ for f in $assets; do
   api -f -X POST -H "Content-Type: $ct" --data-binary @"$dist/$f" "$url?name=$f" -o /dev/null
   echo "  uploaded $f"
 done
+
+echo "== 全部资产上传完成，原子发布 Release v${version} =="
+api -f -X PATCH "https://api.github.com/repos/$REPO/releases/$release_id" -d '{"draft":false}' -o /dev/null
 
 echo "== 匿名验收 =="
 latest=$(curl -sSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")

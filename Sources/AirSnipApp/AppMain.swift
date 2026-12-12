@@ -478,18 +478,29 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerSelectionTranslation(from application: NSRunningApplication? = nil) {
-        guard translationAvailable(), activeCaptureSession == nil, activeLongshotSession == nil else { return }
-        do {
-            guard let app = application ?? NSWorkspace.shared.frontmostApplication else {
-                throw SelectedTextService.SelectionError.noSelection
-            }
-            let text = try SelectedTextService.readSelection(processID: app.processIdentifier)
-            ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: NSEvent.mouseLocation, config: config)
-        } catch SelectedTextService.SelectionError.permissionRequired {
-            SelectedTextService.requestAccess()
-            ToastHUD.show(L10n.tr("请开启 iSnip 的辅助功能权限", "Please grant Accessibility access to iSnip", in: config.language), symbol: "hand.raised", tint: .systemOrange, duration: 3)
-        } catch {
+        guard translationAvailable(), activeCaptureSession == nil, activeLongshotSession == nil, !isCapturingSnapshots else { return }
+        guard let app = application ?? NSWorkspace.shared.frontmostApplication else {
             ToastHUD.show(L10n.tr("未读取到选中文字，可使用截图翻译", "No selected text found — try Capture & Translate", in: config.language), symbol: "text.viewfinder", tint: .systemOrange, duration: 3)
+            return
+        }
+        let pid = app.processIdentifier
+        let bundleID = app.bundleIdentifier
+        let anchor = NSEvent.mouseLocation
+        let lang = config.language
+        Task { @MainActor [weak self] in
+            let readResult: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try SelectedTextService.readSelection(processID: pid, bundleIdentifier: bundleID) }
+            }.value
+            guard let self else { return }
+            switch readResult {
+            case .success(let text):
+                self.ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: anchor, config: self.config)
+            case .failure(SelectedTextService.SelectionError.permissionRequired):
+                SelectedTextService.requestAccess()
+                ToastHUD.show(L10n.tr("请开启 iSnip 的辅助功能权限", "Please grant Accessibility access to iSnip", in: lang), symbol: "hand.raised", tint: .systemOrange, duration: 3)
+            case .failure:
+                ToastHUD.show(L10n.tr("未读取到选中文字，可使用截图翻译", "No selected text found — try Capture & Translate", in: lang), symbol: "text.viewfinder", tint: .systemOrange, duration: 3)
+            }
         }
     }
 
@@ -586,7 +597,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func startPinInlineEditSession(pin: PinWindowController) {
         cleanupStaleCaptureSessionIfNeeded()
-        guard activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard activeCaptureSession == nil, activeLongshotSession == nil, !isCapturingSnapshots, !pin.isClosed else { return }
         let coordinator = makeSessionCoordinator(mode: .inlinePinEdit(pin))
         activeCaptureSession = coordinator
         coordinator.startPinInlineEdit(pin: pin)
@@ -626,7 +637,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             ) != nil else {
                 return false
             }
-            self?.config = cfg
+            self?.updateConfig { current in
+                current.lastSaveFormat = cfg.lastSaveFormat
+                current.smartPngCompression = cfg.smartPngCompression
+                current.pngCompressionQuality = cfg.pngCompressionQuality
+                current.lastSaveDirectory = cfg.lastSaveDirectory
+            }
             if showToast {
                 ToastHUD.show(L10n.tr("已保存", "Saved"))
             }
@@ -706,7 +722,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 forceDialog: forceDialog,
                 configSaveURL: self.configURL
             ) != nil {
-                self.config = cfg
+                self.updateConfig { current in
+                    current.lastSaveFormat = cfg.lastSaveFormat
+                    current.smartPngCompression = cfg.smartPngCompression
+                    current.pngCompressionQuality = cfg.pngCompressionQuality
+                    current.lastSaveDirectory = cfg.lastSaveDirectory
+                }
                 if showToast {
                     ToastHUD.show(L10n.tr("已保存", "Saved"))
                 }

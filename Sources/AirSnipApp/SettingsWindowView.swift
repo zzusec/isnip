@@ -8,13 +8,14 @@ private let dingDingServiceURL = URL(string: "https://dingding.yinso.com")!
 @MainActor
 public final class SettingsWindowController {
     private var window: NSWindow?
-    private let appController: AirSnipAppController
+    private weak var appController: AirSnipAppController?
 
     public init(appController: AirSnipAppController) {
         self.appController = appController
     }
 
     public func show() {
+        guard let appController else { return }
         NSApp.activate(ignoringOtherApps: true)
         if let win = window {
             applyTheme(appController.config.theme, to: win)
@@ -54,7 +55,7 @@ public final class SettingsWindowController {
     }
 
     public func refreshTheme() {
-        if let win = window {
+        if let win = window, let appController {
             applyTheme(appController.config.theme, to: win)
         }
     }
@@ -169,6 +170,7 @@ final class SettingsUpdateState: ObservableObject {
 public struct SettingsRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var app: AirSnipAppController
+    @ObservedObject var otaUpdater: OTAUpdateManager
     @StateObject private var updateState = SettingsUpdateState()
     @State private var selectedTab: SettingsTab
     @State private var searchQuery: String
@@ -182,6 +184,7 @@ public struct SettingsRootView: View {
         initialShowDingDingQR: Bool = false
     ) {
         self.app = app
+        self.otaUpdater = app.otaUpdater
         self._selectedTab = State(initialValue: initialTab)
         self._searchQuery = State(initialValue: initialSearchQuery)
         self._showDingDingQR = State(initialValue: initialShowDingDingQR)
@@ -222,10 +225,10 @@ public struct SettingsRootView: View {
                         HeaderIconButton(
                             symbol: "arrow.clockwise",
                             isActive: false,
-                            spinning: updateState.isChecking || app.otaUpdater.phase.isBusy,
+                            spinning: updateState.isChecking || otaUpdater.phase.isBusy,
                             helpText: L10n.tr("检查更新", "Check for Updates", in: lang)
                         ) {
-                            app.otaUpdater.checkManually()
+                            otaUpdater.checkManually()
                         }
 
                         HeaderIconButton(
@@ -300,6 +303,7 @@ public struct SettingsRootView: View {
                             case .about:
                                 AboutSettingsPane(
                                     app: app,
+                                    otaUpdater: otaUpdater,
                                     updateState: updateState,
                                     onShowDingDingQR: presentDingDingQR
                                 )
@@ -1362,6 +1366,12 @@ private struct HotkeyRow: View {
                 }
             }
         }
+        .onChange(of: recordingSlot) { _, newValue in
+            if newValue != slotID, let m = eventMonitor {
+                NSEvent.removeMonitor(m)
+                eventMonitor = nil
+            }
+        }
         .onDisappear {
             stopRecording()
         }
@@ -1422,8 +1432,9 @@ private struct EditorDefaultsPane: View {
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
-        let clampedActiveIdx = max(0, min(app.config.swatchColors.count - 1, app.config.activeColorIndex))
-        let activeRGB = app.config.swatchColors[clampedActiveIdx]
+        let swatches = app.config.swatchColors.isEmpty ? ColorPalette.defaultSwatches : app.config.swatchColors
+        let clampedActiveIdx = max(0, min(swatches.count - 1, app.config.activeColorIndex))
+        let activeRGB = swatches[clampedActiveIdx]
         let activeLum = (0.299 * Double(activeRGB.r) + 0.587 * Double(activeRGB.g) + 0.114 * Double(activeRGB.b)) / 255.0
         let needsDarkPreview = activeLum > 0.80
 
@@ -1776,14 +1787,23 @@ private struct AboutSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
+    @ObservedObject var otaUpdater: OTAUpdateManager
     @ObservedObject var updateState: SettingsUpdateState
     let onShowDingDingQR: () -> Void
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let repoURL = URL(string: "https://github.com/zzusec/isnip")!
-        let availableRelease = app.otaUpdater.availableRelease ?? updateState.latestRelease
-        let subText = updateState.statusText(in: lang)
+        let availableRelease = otaUpdater.availableRelease ?? updateState.latestRelease
+        let subText: String = {
+            if let rel = availableRelease {
+                return lang.isEnglish ? "v\(rel.version) available" : "发现新版本 v\(rel.version)"
+            }
+            if otaUpdater.phase.isBusy {
+                return lang.isEnglish ? "Checking for updates…" : "正在检查更新…"
+            }
+            return updateState.statusText(in: lang)
+        }()
 
         MagpieCard {
             MagpieSettingRow(
@@ -1797,17 +1817,17 @@ private struct AboutSettingsPane: View {
 
                     if let rel = availableRelease {
                         MagpieTextAction(L10n.tr("更新至 v\(rel.version)", "Update to v\(rel.version)", in: lang), prominent: true) {
-                            app.otaUpdater.presentAvailableUpdate()
+                            otaUpdater.presentAvailableUpdate()
                         }
                     } else {
                         MagpieTextAction(
-                            updateState.isChecking || app.otaUpdater.phase.isBusy
+                            updateState.isChecking || otaUpdater.phase.isBusy
                                 ? L10n.tr("检查中…", "Checking…", in: lang)
                                 : L10n.tr("检查更新", "Check for Updates", in: lang)
                         ) {
-                            app.otaUpdater.checkManually()
+                            otaUpdater.checkManually()
                         }
-                        .disabled(updateState.isChecking || app.otaUpdater.phase.isBusy)
+                        .disabled(updateState.isChecking || otaUpdater.phase.isBusy)
                     }
                 }
             }

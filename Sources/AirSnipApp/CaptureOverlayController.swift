@@ -120,6 +120,9 @@ public final class CaptureSessionCoordinator {
     public let mode: SessionMode
 
     public var persistConfigChanges: Bool = true
+    private var isPresentingModalPanel: Bool = false
+    private var pendingConfigSaveWork: DispatchWorkItem?
+    private var hasPendingConfigSave: Bool = false
     public var onCompleteCopy: ((CGImage, Double) -> Void)?
     public var onCompleteSave: ((CGImage, Double, Bool, inout AirSnipConfig) -> Bool)?
     public var onCompletePin: ((CGImage, Double, CGPoint?) -> Void)?
@@ -138,7 +141,7 @@ public final class CaptureSessionCoordinator {
     }
 
     public var hasVisibleWindows: Bool {
-        screenControllers.contains { $0.panel.isVisible }
+        isPresentingModalPanel || screenControllers.contains { $0.panel.isVisible }
     }
 
     public var allPanelsPersistOnDeactivate: Bool {
@@ -191,14 +194,15 @@ public final class CaptureSessionCoordinator {
     }
 
     public func startPinInlineEdit(pin: PinWindowController) {
-        guard let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
+        guard !pin.isClosed,
+              pin.cgImage.width > 0, pin.cgImage.height > 0,
+              let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
               let rawBuf = PixelBufferRGBA(cgImage: pin.cgImage) else {
             onSessionEnded?()
             return
         }
-        // Build a synthetic full-screen snapshot with the pin's image placed at its current window position
         let sFrame = screen.frame
-        let scale = pin.backingScale
+        let scale = max(1.0, pin.backingScale)
         let fullW = max(1, Int((sFrame.width * CGFloat(scale)).rounded()))
         let fullH = max(1, Int((sFrame.height * CGFloat(scale)).rounded()))
 
@@ -219,17 +223,28 @@ public final class CaptureSessionCoordinator {
         ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: fullW, height: fullH))
 
+        let logicalW = Double(rawBuf.width) / scale
+        let logicalH = Double(rawBuf.height) / scale
+        let maxDispW = Double(sFrame.width) * 0.90
+        let maxDispH = Double(sFrame.height) * 0.84
+        let fitRatio = min(1.0, min(maxDispW / max(1.0, logicalW), maxDispH / max(1.0, logicalH)))
+        let dispW = max(16.0, (logicalW * fitRatio).rounded())
+        let dispH = max(16.0, (logicalH * fitRatio).rounded())
+        let effectivePixelScale = Double(rawBuf.width) / max(1.0, dispW)
+
         let pinFrame = pin.window.frame
-        let drawW = CGFloat(rawBuf.width)
-        let drawH = CGFloat(rawBuf.height)
-        let localLeftPt = pinFrame.minX - sFrame.minX
-        let localBottomPt = pinFrame.minY - sFrame.minY
+        let preferredLeftPt = Double(pinFrame.minX - sFrame.minX)
+        let preferredTopPt = Double(sFrame.maxY - pinFrame.maxY)
+        let selX = max(8.0, min(Double(sFrame.width) - dispW - 8.0, preferredLeftPt))
+        let selY = max(8.0, min(Double(sFrame.height) - dispH - 52.0, preferredTopPt))
+
         let cgDrawRect = CGRect(
-            x: localLeftPt * CGFloat(scale),
-            y: localBottomPt * CGFloat(scale),
-            width: drawW,
-            height: drawH
+            x: selX * scale,
+            y: (Double(sFrame.height) - selY - dispH) * scale,
+            width: dispW * scale,
+            height: dispH * scale
         )
+        ctx.interpolationQuality = .high
         ctx.draw(pin.cgImage, in: cgDrawRect)
 
         guard let fullCG = ctx.makeImage(),
@@ -238,13 +253,7 @@ public final class CaptureSessionCoordinator {
             return
         }
 
-        let selTopDown = ASRect(
-            x: Double(localLeftPt),
-            y: Double(sFrame.height - (localBottomPt + drawH / CGFloat(scale))),
-            width: Double(drawW) / scale,
-            height: Double(drawH) / scale
-        )
-
+        let selTopDown = ASRect(x: selX, y: selY, width: dispW, height: dispH)
         let snap = CapturedScreenSnapshot(
             screen: screen,
             frameInGlobalAppKit: sFrame,
@@ -257,12 +266,23 @@ public final class CaptureSessionCoordinator {
 
         pin.window.orderOut(nil)
         let ctrl = OverlayScreenController(snapshot: snap, coordinator: self, lockedInitialSelection: selTopDown)
+        // Attach the original pin CGImage directly so baking preserves transparent rounded corners & full resolution.
+        ctrl.canvasView.attachStandaloneSourceImage(
+            cgImage: pin.cgImage,
+            rawBuffer: rawBuf,
+            pixelScale: effectivePixelScale,
+            nativeBackingScale: scale
+        )
         screenControllers.append(ctrl)
         ctrl.show()
         ctrl.focusWindow()
     }
 
     public func startStandaloneImageEdit(cgImage: CGImage, backingScale: Double, screen: NSScreen) {
+        guard cgImage.width > 0, cgImage.height > 0 else {
+            onSessionEnded?()
+            return
+        }
         let sFrame = screen.frame
         let scale = max(1.0, backingScale)
         let fullW = max(1, Int((sFrame.width * CGFloat(scale)).rounded()))
@@ -344,17 +364,42 @@ public final class CaptureSessionCoordinator {
 
     func mutateConfig(_ block: (inout AirSnipConfig) -> Void) {
         block(&config)
-        if persistConfigChanges {
-            try? config.save()
-        }
         onConfigMutated?(config)
+        guard persistConfigChanges else { return }
+        hasPendingConfigSave = true
+        pendingConfigSaveWork?.cancel()
+        let snapshotToSave = config
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.hasPendingConfigSave = false
+                self?.pendingConfigSaveWork = nil
+            }
+            Task.detached(priority: .utility) {
+                try? snapshotToSave.save()
+            }
+        }
+        pendingConfigSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func flushPendingConfigSave() {
+        pendingConfigSaveWork?.cancel()
+        pendingConfigSaveWork = nil
+        guard persistConfigChanges, hasPendingConfigSave else { return }
+        hasPendingConfigSave = false
+        let snapshotToSave = config
+        Task.detached(priority: .utility) {
+            try? snapshotToSave.save()
+        }
     }
 
     func finishWithCopy(image: CGImage, scale: Double) {
         if case .inlinePinEdit(let pin) = mode {
             closeAllWindows()
-            pin.updateImage(image)
-            pin.show()
+            if !pin.isClosed {
+                pin.updateImage(image)
+                pin.show()
+            }
             onSessionEnded?()
             return
         }
@@ -370,7 +415,7 @@ public final class CaptureSessionCoordinator {
             if onCompleteSave?(image, scale, false, &cfg) ?? false {
                 self.config = cfg
             }
-            if case .inlinePinEdit(let pin) = mode {
+            if case .inlinePinEdit(let pin) = mode, !pin.isClosed {
                 pin.updateImage(image)
                 pin.show()
             }
@@ -378,7 +423,9 @@ public final class CaptureSessionCoordinator {
             return
         }
 
-        // Hide overlay level temporarily so NSSavePanel appears cleanly above
+        // Hide overlay level temporarily so NSSavePanel appears cleanly above while keeping session alive.
+        isPresentingModalPanel = true
+        defer { isPresentingModalPanel = false }
         for c in screenControllers {
             c.panel.orderOut(nil)
         }
@@ -386,7 +433,7 @@ public final class CaptureSessionCoordinator {
         let saved = onCompleteSave?(image, scale, true, &cfg) ?? false
         if saved {
             self.config = cfg
-            if case .inlinePinEdit(let pin) = mode {
+            if case .inlinePinEdit(let pin) = mode, !pin.isClosed {
                 pin.updateImage(image)
                 pin.show()
             }
@@ -403,8 +450,10 @@ public final class CaptureSessionCoordinator {
     func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?) {
         if case .inlinePinEdit(let pin) = mode {
             closeAllWindows()
-            pin.updateImage(image)
-            pin.show()
+            if !pin.isClosed {
+                pin.updateImage(image)
+                pin.show()
+            }
             onSessionEnded?()
             return
         }
@@ -414,7 +463,7 @@ public final class CaptureSessionCoordinator {
     }
 
     func finishWithOCR(rawImage: CGImage, anchorScreenPoint: NSPoint?) {
-        if case .inlinePinEdit(let pin) = mode {
+        if case .inlinePinEdit(let pin) = mode, !pin.isClosed {
             pin.show()
         }
         closeAllWindows()
@@ -436,7 +485,9 @@ public final class CaptureSessionCoordinator {
     public func cancelSession() {
         if case .inlinePinEdit(let pin) = mode {
             closeAllWindows()
-            pin.show()
+            if !pin.isClosed {
+                pin.show()
+            }
             onSessionEnded?()
             return
         }
@@ -445,12 +496,17 @@ public final class CaptureSessionCoordinator {
     }
 
     private func closeAllWindows() {
+        flushPendingConfigSave()
         for c in screenControllers {
+            c.canvasView.teardownTransientTasks()
             c.panel.ignoresMouseEvents = true
             c.panel.isReleasedWhenClosed = false
+            c.panel.orderOut(nil)
+            c.panel.contentView = nil
             c.panel.close()
         }
         screenControllers.removeAll()
+        AnnotationRenderer.clearBlurCache()
         NSCursor.arrow.set()
     }
 }
@@ -531,6 +587,7 @@ final class OverlayCanvasView: NSView {
         let rawImage: CGImage
         let rawBuffer: PixelBufferRGBA
         let pixelScale: Double
+        let nativeBackingScale: Double
         let ownerName: String
         var isWindowCapture: Bool = true
     }
@@ -622,8 +679,10 @@ final class OverlayCanvasView: NSView {
     private var cancelConfirmBanner: String?
     private var cancelBannerTask: Task<Void, Never>?
 
-    // Cached full-screen Gaussian-approximated backdrop for 120Hz Liquid Glass translucency
-    private lazy var blurredBackdropCGImage: CGImage? = {
+    // Cached full-screen Gaussian-approximated backdrop for 120Hz Liquid Glass translucency (invalidated on recapture)
+    private var _blurredBackdropCGImage: CGImage?
+    private var blurredBackdropCGImage: CGImage? {
+        if let cached = _blurredBackdropCGImage { return cached }
         let srcW = snapshot.cgImage.width
         let srcH = snapshot.cgImage.height
         let dsW = max(64, srcW / 4)
@@ -644,8 +703,18 @@ final class OverlayCanvasView: NSView {
         ctx.interpolationQuality = .medium
         ctx.draw(snapshot.cgImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
         let downsampled = PixelBufferRGBA(width: dsW, height: dsH, rgba: buf)
-        return BoxBlurEngine.blur(downsampled, radius: 10).makeCGImage()
-    }()
+        let built = BoxBlurEngine.blur(downsampled, radius: 10).makeCGImage()
+        _blurredBackdropCGImage = built
+        return built
+    }
+
+    func teardownTransientTasks() {
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        cancelBannerTask?.cancel()
+        cancelBannerTask = nil
+        _blurredBackdropCGImage = nil
+    }
 
     init(
         frame: NSRect,
@@ -702,6 +771,8 @@ final class OverlayCanvasView: NSView {
     func resetSelectionState() {
         guard !selectionLocked else { return }
         commitInlineEditorsIfNeeded()
+        _blurredBackdropCGImage = nil
+        AnnotationRenderer.clearBlurCache()
         isolatedWindowCapture = nil
         selection = nil
         activeTool = nil
@@ -712,11 +783,17 @@ final class OverlayCanvasView: NSView {
         needsDisplay = true
     }
 
-    func attachStandaloneSourceImage(cgImage: CGImage, rawBuffer: PixelBufferRGBA, pixelScale: Double) {
+    func attachStandaloneSourceImage(
+        cgImage: CGImage,
+        rawBuffer: PixelBufferRGBA,
+        pixelScale: Double,
+        nativeBackingScale: Double? = nil
+    ) {
         isolatedWindowCapture = IsolatedWindowCapture(
             rawImage: cgImage,
             rawBuffer: rawBuffer,
             pixelScale: pixelScale,
+            nativeBackingScale: max(1.0, nativeBackingScale ?? snapshot.backingScale),
             ownerName: "",
             isWindowCapture: false
         )
@@ -748,6 +825,7 @@ final class OverlayCanvasView: NSView {
             rawImage: windowImage,
             rawBuffer: rawBuf,
             pixelScale: pxScale,
+            nativeBackingScale: max(1.0, pxScale),
             ownerName: "SampleApp"
         )
         selection = rect
@@ -766,6 +844,8 @@ final class OverlayCanvasView: NSView {
             select: false
         )
         let out = bakeCurrentSelectionOutput()
+        _blurredBackdropCGImage = nil
+        AnnotationRenderer.clearBlurCache()
         isolatedWindowCapture = nil
         selection = nil
         selectionLocked = false
@@ -2448,7 +2528,9 @@ final class OverlayCanvasView: NSView {
                 width: swSide,
                 height: swSide
             )
-            let col = cfg.swatchColors[idx]
+            let col = (0..<cfg.swatchColors.count).contains(idx)
+                ? cfg.swatchColors[idx]
+                : ColorPalette.defaultSwatches[min(idx, ColorPalette.defaultSwatches.count - 1)]
 
             // Circular color dot
             ctx.saveGState()
@@ -3603,7 +3685,9 @@ final class OverlayCanvasView: NSView {
             if document.deleteSelected() {
                 needsDisplay = true
             } else if let iso = isolatedWindowCapture, iso.isWindowCapture, document.isEmpty {
-                isolatedWindowCapture = nil
+                _blurredBackdropCGImage = nil
+        AnnotationRenderer.clearBlurCache()
+        isolatedWindowCapture = nil
                 selection = nil
                 selectionLocked = false
                 activeTool = nil
@@ -3694,7 +3778,7 @@ final class OverlayCanvasView: NSView {
         needsDisplay = true
     }
 
-    private func applyColorPickerSV(at pt: CGPoint, swatchIndex: Int) {
+    private func applyColorPickerSV(at pt: CGPoint, swatchIndex: Int, recordUndo: Bool = false) {
         guard var picker = colorPicker else { return }
         let s = max(0.0, min(1.0, Double((pt.x - picker.svRect.minX) / max(1, picker.svRect.width))))
         let v = max(0.0, min(1.0, 1.0 - Double((pt.y - picker.svRect.minY) / max(1, picker.svRect.height))))
@@ -3702,21 +3786,21 @@ final class OverlayCanvasView: NSView {
         picker.val = v
         colorPicker = picker
         let rgb = ColorPalette.hsvToRGB(h: picker.hue, s: s, v: v)
-        applySwatchColor(rgb, at: swatchIndex)
+        applySwatchColor(rgb, at: swatchIndex, recordUndo: recordUndo)
         needsDisplay = true
     }
 
-    private func applyColorPickerHue(at pt: CGPoint, swatchIndex: Int) {
+    private func applyColorPickerHue(at pt: CGPoint, swatchIndex: Int, recordUndo: Bool = false) {
         guard var picker = colorPicker else { return }
         let h = max(0.0, min(359.9, Double((pt.x - picker.hueRect.minX) / max(1, picker.hueRect.width)) * 360.0))
         picker.hue = h
         colorPicker = picker
         let rgb = ColorPalette.hsvToRGB(h: h, s: picker.sat, v: picker.val)
-        applySwatchColor(rgb, at: swatchIndex)
+        applySwatchColor(rgb, at: swatchIndex, recordUndo: recordUndo)
         needsDisplay = true
     }
 
-    private func applySwatchColor(_ color: RGBAColor, at index: Int) {
+    private func applySwatchColor(_ color: RGBAColor, at index: Int, recordUndo: Bool = true) {
         coordinator?.mutateConfig { cfg in
             if (0..<cfg.swatchColors.count).contains(index) {
                 cfg.swatchColors[index] = color
@@ -3724,7 +3808,7 @@ final class OverlayCanvasView: NSView {
             cfg.activeColorIndex = index
         }
         if let selID = document.selectedID {
-            document.updateObject(id: selID, recordUndo: false) { $0.style.color = color }
+            document.updateObject(id: selID, recordUndo: recordUndo) { $0.style.color = color }
         }
     }
 
@@ -4009,6 +4093,8 @@ final class OverlayCanvasView: NSView {
             backingScale: Double(cg.width) / max(1.0, Double(bounds.width)),
             windowsLocalTopDown: []
         )
+        _blurredBackdropCGImage = nil
+        AnnotationRenderer.clearBlurCache()
         isolatedWindowCapture = nil
         selection = nil
         selectionLocked = false
@@ -4032,6 +4118,7 @@ final class OverlayCanvasView: NSView {
             defer { self.isCapturingIsolatedWindow = false }
 
             guard let capturedCG = await ScreenCaptureService.captureSingleWindow(windowID: candidate.windowID, fallbackScale: fallbackScale) else {
+                guard self.window?.isVisible == true else { return }
                 ToastHUD.show(
                     L10n.tr("窗口捕获失败，请重新点选；或拖动框选屏幕区域", "Window capture failed. Click again to retry, or drag to capture a screen region."),
                     symbol: "exclamationmark.triangle.fill",
@@ -4039,6 +4126,8 @@ final class OverlayCanvasView: NSView {
                 )
                 return
             }
+            // Bail out cleanly if the overlay session was cancelled or user already started a different selection.
+            guard self.window?.isVisible == true, !self.selectionLocked else { return }
             guard let rawBuf = PixelBufferRGBA(cgImage: capturedCG) else { return }
 
             let logicalW = Double(capturedCG.width) / max(1.0, fallbackScale)
@@ -4076,6 +4165,7 @@ final class OverlayCanvasView: NSView {
                 rawImage: capturedCG,
                 rawBuffer: rawBuf,
                 pixelScale: effectiveScale,
+                nativeBackingScale: max(1.0, fallbackScale),
                 ownerName: candidate.ownerName
             )
             self.selection = displayRect
@@ -4131,8 +4221,8 @@ final class OverlayCanvasView: NSView {
     }
 
     private var outputBackingScale: Double {
-        if let iso = isolatedWindowCapture, iso.isWindowCapture {
-            return iso.pixelScale
+        if let iso = isolatedWindowCapture {
+            return iso.nativeBackingScale
         }
         return snapshot.backingScale
     }
@@ -4242,8 +4332,7 @@ final class OverlayCanvasView: NSView {
             let end = shift ? GeometrySnap.snapDirection(from: origin, to: current) : current
             return .line(from: origin, to: end)
         case .freehand:
-            let cleanPts = freehandPts.count > 1 ? Array(freehandPts.prefix(freehandPts.count)) : [origin, current]
-            return .freehand(points: cleanPts)
+            return .freehand(points: freehandPts.count > 1 ? freehandPts : [origin, current])
         case .number:
             let end = shift ? GeometrySnap.snapDirection(from: origin, to: current) : current
             return .number(center: origin, tip: end, number: 1, fontSize: currentNumberFontSize)

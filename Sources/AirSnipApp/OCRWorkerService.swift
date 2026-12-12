@@ -3,6 +3,20 @@ import Darwin
 import Foundation
 import AirSnipCore
 
+/// Thread-safe cancellation token bridging Swift Task cancellation into synchronous GCD queues.
+private final class AtomicCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+    }
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+}
+
 /// Out-of-process offline Vision OCR worker (`--ocr-worker`).
 /// Hosts Apple Vision's Espresso/BNNS model allocations in a short-lived child process that
 /// exits automatically after 25s of idle time, returning 50-140 MB of resident model memory to macOS.
@@ -49,7 +63,7 @@ public enum OCRWorkerProcess {
                 }
             }
 
-            guard let responseFrame, OCRWorkerPipeIO.writeAll(fd: responseFD, data: responseFrame) else {
+            guard let responseFrame, OCRWorkerPipeIO.writeAll(fd: responseFD, data: responseFrame, timeoutMs: 10_000) else {
                 break
             }
         }
@@ -70,6 +84,8 @@ public final class OCRWorkerClient: @unchecked Sendable {
     private var activeUserWaiters = 0
     private var prewarmScheduled = false
 
+    // Protected by `stateLock` so `terminateWorkerIfRunning()` can immediately terminate a hung child
+    // during app shutdown or OTA update without waiting behind a blocked `queue`.
     private var workerProcess: Process?
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
@@ -115,45 +131,57 @@ public final class OCRWorkerClient: @unchecked Sendable {
             return OCRRecognitionResult(rawText: "", paragraphText: "")
         }
         try Task.checkCancellation()
+        let cancelToken = AtomicCancelToken()
         stateLock.withLock { activeUserWaiters += 1 }
         defer {
             stateLock.withLock { activeUserWaiters = max(0, activeUserWaiters - 1) }
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async { [self] in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                do {
-                    if let workerResult = try sendLocked(
-                        image: cgImage,
-                        languagePreference: languagePreference,
-                        detectBarcodes: detectBarcodes,
-                        timeoutMs: workerHasServedRequest ? 45_000 : 120_000
-                    ) {
-                        continuation.resume(returning: workerResult)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    if cancelToken.isCancelled {
+                        continuation.resume(throwing: CancellationError())
                         return
                     }
-                    // Transport / spawn failure -> graceful in-process fallback so OCR always works.
-                    let fallback = try LocalVisionOCR.recognizeDetailed(
-                        cgImage: cgImage,
-                        languagePreference: languagePreference,
-                        detectBarcodes: detectBarcodes
-                    )
-                    continuation.resume(returning: fallback)
-                } catch {
-                    continuation.resume(throwing: error)
+                    let timeoutMs: Int32 = stateLock.withLock { workerHasServedRequest ? 45_000 : 120_000 }
+                    do {
+                        if let workerResult = try sendLocked(
+                            image: cgImage,
+                            languagePreference: languagePreference,
+                            detectBarcodes: detectBarcodes,
+                            timeoutMs: timeoutMs
+                        ) {
+                            if cancelToken.isCancelled {
+                                continuation.resume(throwing: CancellationError())
+                            } else {
+                                continuation.resume(returning: workerResult)
+                            }
+                            return
+                        }
+                        if cancelToken.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        let fallback = try LocalVisionOCR.recognizeDetailed(
+                            cgImage: cgImage,
+                            languagePreference: languagePreference,
+                            detectBarcodes: detectBarcodes
+                        )
+                        continuation.resume(returning: fallback)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancelToken.cancel()
         }
     }
 
+    /// Synchronously tears down the worker subprocess immediately (safe to call from `applicationWillTerminate` / OTA).
     public func terminateWorkerIfRunning() {
-        queue.async { [self] in
-            teardownWorkerLocked(terminateProcess: true)
-        }
+        teardownWorker(terminateProcess: true)
     }
 
     /// Returns `nil` only for transport/spawn failures (eligible for in-process fallback).
@@ -181,17 +209,14 @@ public final class OCRWorkerClient: @unchecked Sendable {
             return nil
         }
 
-        // Try once on existing worker; if it had just exited from idle timeout, respawn once cleanly.
         for attempt in 0..<2 {
-            guard ensureWorkerRunningLocked(),
-                  let inFD = stdinPipe?.fileHandleForWriting.fileDescriptor,
-                  let outFD = stdoutPipe?.fileHandleForReading.fileDescriptor else {
-                teardownWorkerLocked(terminateProcess: true)
+            guard let handles = ensureWorkerRunning() else {
+                teardownWorker(terminateProcess: true)
                 return nil
             }
-            if OCRWorkerPipeIO.writeAll(fd: inFD, data: requestFrame),
-               let response = OCRWorkerPipeIO.readResponseFrame(fd: outFD, timeoutMs: timeoutMs) {
-                workerHasServedRequest = true
+            if OCRWorkerPipeIO.writeAll(fd: handles.inFD, data: requestFrame, timeoutMs: 10_000),
+               let response = OCRWorkerPipeIO.readResponseFrame(fd: handles.outFD, timeoutMs: timeoutMs) {
+                stateLock.withLock { workerHasServedRequest = true }
                 if let errMsg = response.errorMessage, !errMsg.isEmpty {
                     throw NSError(domain: "iSnip.OCR", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: errMsg
@@ -199,21 +224,28 @@ public final class OCRWorkerClient: @unchecked Sendable {
                 }
                 return response.recognitionResult
             }
-            teardownWorkerLocked(terminateProcess: true)
+            teardownWorker(terminateProcess: true)
             if attempt == 1 { break }
         }
         return nil
     }
 
-    private func ensureWorkerRunningLocked() -> Bool {
-        if let proc = workerProcess, proc.isRunning, stdinPipe != nil, stdoutPipe != nil {
-            return true
+    private func ensureWorkerRunning() -> (inFD: Int32, outFD: Int32)? {
+        if let existing = stateLock.withLock({ () -> (Int32, Int32)? in
+            guard let proc = workerProcess, proc.isRunning,
+                  let inPipe = stdinPipe, let outPipe = stdoutPipe else {
+                return nil
+            }
+            return (inPipe.fileHandleForWriting.fileDescriptor, outPipe.fileHandleForReading.fileDescriptor)
+        }) {
+            return existing
         }
-        teardownWorkerLocked(terminateProcess: true)
 
+        teardownWorker(terminateProcess: true)
         guard let execURL = resolveExecutableURL() else {
-            return false
+            return nil
         }
+
         let proc = Process()
         let inPipe = Pipe()
         let outPipe = Pipe()
@@ -225,29 +257,37 @@ public final class OCRWorkerClient: @unchecked Sendable {
         do {
             try proc.run()
         } catch {
-            return false
+            return nil
         }
-        workerProcess = proc
-        stdinPipe = inPipe
-        stdoutPipe = outPipe
-        workerHasServedRequest = false
-        return true
+        // Close child-side ends in parent so EOF propagates cleanly.
+        try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+
+        stateLock.withLock {
+            workerProcess = proc
+            stdinPipe = inPipe
+            stdoutPipe = outPipe
+            workerHasServedRequest = false
+        }
+        return (inPipe.fileHandleForWriting.fileDescriptor, outPipe.fileHandleForReading.fileDescriptor)
     }
 
-    private func teardownWorkerLocked(terminateProcess: Bool) {
-        if let inPipe = stdinPipe {
-            try? inPipe.fileHandleForWriting.close()
+    private func teardownWorker(terminateProcess: Bool) {
+        let (proc, inPipe, outPipe) = stateLock.withLock { () -> (Process?, Pipe?, Pipe?) in
+            let p = workerProcess
+            let ip = stdinPipe
+            let op = stdoutPipe
+            workerProcess = nil
+            stdinPipe = nil
+            stdoutPipe = nil
+            workerHasServedRequest = false
+            return (p, ip, op)
         }
-        if let outPipe = stdoutPipe {
-            try? outPipe.fileHandleForReading.close()
-        }
-        if terminateProcess, let proc = workerProcess, proc.isRunning {
+        if let inPipe { try? inPipe.fileHandleForWriting.close() }
+        if let outPipe { try? outPipe.fileHandleForReading.close() }
+        if terminateProcess, let proc, proc.isRunning {
             proc.terminate()
         }
-        workerProcess = nil
-        stdinPipe = nil
-        stdoutPipe = nil
-        workerHasServedRequest = false
     }
 
     private func resolveExecutableURL() -> URL? {

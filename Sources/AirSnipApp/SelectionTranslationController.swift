@@ -1,9 +1,27 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import SwiftUI
 import AirSnipCore
 
 enum SelectedTextService {
+    static let maxSelectionLength = 8_192
+
+    /// Password managers and credential vaults that must never be scraped by selection translation.
+    static let sensitiveBundleIdentifiers: Set<String> = [
+        "com.apple.Passwords",
+        "com.apple.keychainaccess",
+        "com.agilebits.onepassword7",
+        "com.1password.1password",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.lastpass.LastPass",
+        "com.dashlane.Dashlane",
+        "in.sinew.Enpass-Desktop",
+        "com.strongboxsafe.strongbox.macos",
+        "com.apple.SecurityAgent"
+    ]
+
     enum SelectionError: LocalizedError {
         case permissionRequired
         case noSelection
@@ -29,26 +47,52 @@ enum SelectedTextService {
         AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
 
-    static func readSelection(processID: pid_t) throws -> String {
+    static func isSensitiveApplication(bundleIdentifier: String?) -> Bool {
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        if sensitiveBundleIdentifiers.contains(raw) { return true }
+        let lower = raw.lowercased()
+        return lower.contains("1password") || lower.contains("bitwarden") || lower.contains("keepass")
+    }
+
+    static func readSelection(processID: pid_t, bundleIdentifier: String? = nil) throws -> String {
         guard AXIsProcessTrusted() else { throw SelectionError.permissionRequired }
         guard processID != ProcessInfo.processInfo.processIdentifier else { throw SelectionError.noSelection }
+        guard !IsSecureEventInputEnabled(), !isSensitiveApplication(bundleIdentifier: bundleIdentifier) else {
+            throw SelectionError.noSelection
+        }
+
         let app = AXUIElementCreateApplication(processID)
         AXUIElementSetMessagingTimeout(app, 0.2)
         guard let focused = attribute(kAXFocusedUIElementAttribute, of: app),
               CFGetTypeID(focused) == AXUIElementGetTypeID() else {
             throw SelectionError.noSelection
         }
-        var element = unsafeBitCast(focused, to: AXUIElement.self)
-        for _ in 0..<6 {
-            AXUIElementSetMessagingTimeout(element, 0.2)
-            let role = attribute(kAXRoleAttribute, of: element) as? String
-            let subrole = attribute(kAXSubroleAttribute, of: element) as? String
-            guard role != kAXSecureTextFieldSubrole, subrole != kAXSecureTextFieldSubrole else {
+
+        // Walk the ancestor chain FIRST so nested children inside a secure password field
+        // cannot be read before their AXSecureTextField ancestor is detected.
+        var chain: [AXUIElement] = []
+        var cursor = unsafeBitCast(focused, to: AXUIElement.self)
+        for _ in 0..<8 {
+            AXUIElementSetMessagingTimeout(cursor, 0.2)
+            let role = attribute(kAXRoleAttribute, of: cursor) as? String
+            let subrole = attribute(kAXSubroleAttribute, of: cursor) as? String
+            if role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole {
                 throw SelectionError.noSelection
             }
-            if let selected = attribute(kAXSelectedTextAttribute, of: element) as? String,
-               !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return selected.trimmingCharacters(in: .whitespacesAndNewlines)
+            chain.append(cursor)
+            guard let parent = attribute(kAXParentAttribute, of: cursor),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+            cursor = unsafeBitCast(parent, to: AXUIElement.self)
+        }
+
+        for element in chain {
+            if let selected = attribute(kAXSelectedTextAttribute, of: element) as? String {
+                let trimmed = selected.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return String(trimmed.prefix(maxSelectionLength))
+                }
             }
             if let range = attribute(kAXSelectedTextRangeAttribute, of: element),
                CFGetTypeID(range) == AXValueGetTypeID() {
@@ -59,15 +103,14 @@ enum SelectedTextService {
                    selectedRange.location >= 0, selectedRange.length > 0 {
                     var result: CFTypeRef?
                     if AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, value, &result) == .success,
-                       let text = result as? String,
-                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                       let text = result as? String {
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            return String(trimmed.prefix(maxSelectionLength))
+                        }
                     }
                 }
             }
-            guard let parent = attribute(kAXParentAttribute, of: element),
-                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
-            element = unsafeBitCast(parent, to: AXUIElement.self)
         }
         throw SelectionError.noSelection
     }
@@ -90,9 +133,15 @@ final class SelectionTranslationController {
     private var selectedText = ""
     private var selectedProcessID: pid_t?
 
+    deinit {
+        selectionTask?.cancel()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+
     func setEnabled(_ enabled: Bool) {
         selectionTask?.cancel()
-        panel?.orderOut(nil)
+        selectionTask = nil
+        clearTransientSelection(releasePanel: !enabled)
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         guard enabled else { return }
@@ -101,16 +150,26 @@ final class SelectionTranslationController {
         }
     }
 
+    private func clearTransientSelection(releasePanel: Bool = false) {
+        selectedText = ""
+        selectedProcessID = nil
+        panel?.orderOut(nil)
+        if releasePanel {
+            panel?.contentView = nil
+            panel = nil
+        }
+    }
+
     private func handleMouse(_ event: NSEvent) {
         if event.type != .leftMouseDown && event.type != .leftMouseUp {
             selectionTask?.cancel()
-            panel?.orderOut(nil)
+            clearTransientSelection()
             mouseDownPoint = nil
             return
         }
         if event.type == .leftMouseDown {
             selectionTask?.cancel()
-            panel?.orderOut(nil)
+            clearTransientSelection()
             mouseDownPoint = NSEvent.mouseLocation
             return
         }
@@ -121,11 +180,20 @@ final class SelectionTranslationController {
               AXIsProcessTrusted(), canShowButton?() != false,
               let app = NSWorkspace.shared.frontmostApplication else { return }
         let pid = app.processIdentifier
+        let bundleID = app.bundleIdentifier
+        guard !SelectedTextService.isSensitiveApplication(bundleIdentifier: bundleID) else { return }
+
         selectionTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled, let self, self.canShowButton?() != false,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  let text = try? SelectedTextService.readSelection(processID: pid) else { return }
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            // Perform synchronous Accessibility IPC off the main thread so slow target apps never stall iSnip UI.
+            let text: String? = await Task.detached(priority: .userInitiated) {
+                try? SelectedTextService.readSelection(processID: pid, bundleIdentifier: bundleID)
+            }.value
+            guard !Task.isCancelled, let text, !text.isEmpty,
+                  self.canShowButton?() != false,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             self.selectedText = text
             self.selectedProcessID = pid
             self.showButton(near: end)
@@ -133,8 +201,7 @@ final class SelectionTranslationController {
     }
 
     func refreshLanguage() {
-        panel?.orderOut(nil)
-        panel = nil
+        clearTransientSelection(releasePanel: true)
     }
 
     private func showButton(near point: NSPoint) {
@@ -158,53 +225,48 @@ final class SelectionTranslationController {
             let root = SelectionTranslatePillView { [weak self] in
                 self?.translateSelection()
             }
-            let host = FirstMouseHostingView(rootView: root)
-            host.frame = NSRect(origin: .zero, size: size)
-            bubble.contentView = host
+            bubble.contentView = NSHostingView(rootView: root)
             panel = bubble
         }
         panel?.setFrame(frame, display: true)
         panel?.orderFrontRegardless()
     }
 
-    @objc private func translateSelection() {
-        panel?.orderOut(nil)
-        guard !selectedText.isEmpty,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == selectedProcessID else { return }
-        onTranslate?(selectedText, NSEvent.mouseLocation)
+    private func translateSelection() {
+        let text = selectedText
+        let anchor = panel.map { NSPoint(x: $0.frame.minX, y: $0.frame.minY) } ?? NSEvent.mouseLocation
+        clearTransientSelection()
+        guard !text.isEmpty else { return }
+        onTranslate?(text, anchor)
     }
 }
 
 private struct SelectionTranslatePillView: View {
     @Environment(\.colorScheme) private var colorScheme
     let action: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
-        let p = MagpiePalette(colorScheme: colorScheme)
+        let isDark = colorScheme == .dark
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: "character.bubble")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(p.inkPrimary)
                 Text(L10n.tr("翻译", "Translate"))
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(p.inkPrimary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(isDark ? Color(red: 0.96, green: 0.96, blue: 0.97) : Color(red: 0.09, green: 0.09, blue: 0.11))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isHovered ? p.segmentedTrack : p.cardBg)
+                Capsule()
+                    .fill(isDark ? Color(red: 0.13, green: 0.13, blue: 0.15) : Color.white)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12), lineWidth: 1)
+                    )
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(p.cardBorder, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(L10n.tr("翻译选中文字", "Translate Selected Text"))
-        .accessibilityLabel(L10n.tr("翻译选中文字", "Translate Selected Text"))
+        .padding(1)
     }
 }

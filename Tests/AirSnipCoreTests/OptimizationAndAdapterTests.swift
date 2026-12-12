@@ -6,7 +6,7 @@ import XCTest
 
 final class OptimizationAndAdapterTests: XCTestCase {
 
-    func testOCRWorkerRequestAndResponseCodecRoundTrip() throws {
+    func testOCRWorkerRequestAndResponseCodecRoundTripAndOverflowGuards() throws {
         let header = OCRWorkerRequestHeader(
             width: 4,
             height: 3,
@@ -15,19 +15,31 @@ final class OptimizationAndAdapterTests: XCTestCase {
         )
         XCTAssertEqual(header.expectedPayloadBytes, 4 * 3 * 4)
 
-        let rgba = Data((0..<header.expectedPayloadBytes).map { UInt8($0 & 0xFF) })
+        // Non-positive and overflowing dimensions must return nil and fail encoding.
+        XCTAssertNil(OCRWorkerRequestHeader(width: 0, height: 10, languagePreference: "auto", detectBarcodes: false).expectedPayloadBytes)
+        XCTAssertNil(OCRWorkerRequestHeader(width: -4, height: 10, languagePreference: "auto", detectBarcodes: false).expectedPayloadBytes)
+        XCTAssertNil(OCRWorkerRequestHeader(width: Int.max / 2, height: 10, languagePreference: "auto", detectBarcodes: false).expectedPayloadBytes)
+        XCTAssertThrowsError(try OCRWorkerFrameCodec.encodeRequest(
+            header: OCRWorkerRequestHeader(width: 0, height: 0, languagePreference: "auto", detectBarcodes: false),
+            rgbaData: Data()
+        ))
+
+        let rgba = Data((0..<(4 * 3 * 4)).map { UInt8($0 & 0xFF) })
         let encodedReq = try OCRWorkerFrameCodec.encodeRequest(header: header, rgbaData: rgba)
         let decodedReq = try XCTUnwrap(OCRWorkerFrameCodec.decodeRequest(from: encodedReq))
         XCTAssertEqual(decodedReq.header, header)
         XCTAssertEqual(decodedReq.rgbaData, rgba)
 
-        // Corrupt magic must be rejected cleanly.
+        // Corrupt magic and truncated payload must be rejected.
         var badMagic = encodedReq
         badMagic[0] ^= 0xFF
         XCTAssertNil(OCRWorkerFrameCodec.decodeRequest(from: badMagic))
-
-        // Truncated payload must be rejected.
         XCTAssertNil(OCRWorkerFrameCodec.decodeRequest(from: encodedReq.dropLast(1)))
+
+        // Out-of-bounds readUInt32BE must return nil rather than trap.
+        XCTAssertNil(OCRWorkerFrameCodec.readUInt32BE(Data([1, 2, 3]), offset: 0))
+        XCTAssertNil(OCRWorkerFrameCodec.readUInt32BE(Data([1, 2, 3, 4]), offset: -1))
+        XCTAssertNil(OCRWorkerFrameCodec.readUInt32BE(Data([1, 2, 3, 4]), offset: 1))
 
         let response = OCRWorkerResponsePayload(
             rawText: "Hello\n世界",
@@ -59,6 +71,9 @@ final class OptimizationAndAdapterTests: XCTestCase {
 
         let extracted = try XCTUnwrap(OCRWorkerImageCodec.extractRGBA(from: image))
         XCTAssertEqual(extracted, pixels)
+
+        // Overflowing dimensions must return nil safely.
+        XCTAssertNil(OCRWorkerImageCodec.makeCGImage(rgba: Data(), width: Int.max / 2, height: 10))
     }
 
     func testOCRWorkerPipeIORoundTripAndIdleTimeout() throws {
@@ -71,7 +86,6 @@ final class OptimizationAndAdapterTests: XCTestCase {
             close(writeFD)
         }
 
-        // Empty pipe times out promptly instead of blocking indefinitely.
         XCTAssertNil(OCRWorkerPipeIO.readRequestFrame(fd: readFD, idleTimeoutMs: 40))
 
         let header = OCRWorkerRequestHeader(width: 2, height: 2, languagePreference: "auto", detectBarcodes: false)
@@ -116,29 +130,148 @@ final class OptimizationAndAdapterTests: XCTestCase {
         XCTAssertEqual(TerminalClipboardPolicy.formattedTerminalPath(for: spacedURL), "'/tmp/my shots/cap'\\''1.png'")
     }
 
-    func testTerminalClipboardTempStoreWritesUpdatesAndPrunes() throws {
+    func testTerminalClipboardTempStoreEnforcesPrivatePermissionsRejectsSymlinksAndPrunes() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("isnip-clip-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
+        let clipDir = tempRoot.appendingPathComponent("clip", isDirectory: true)
         let now = Date()
         let firstData = Data([0x89, 0x50, 0x4E, 0x47, 0x01])
-        let firstURL = try TerminalClipboardTempStore.writeTemporaryPNG(firstData, directory: tempRoot, now: now)
+        let firstURL = try TerminalClipboardTempStore.writeTemporaryPNG(firstData, directory: clipDir, now: now)
         XCTAssertTrue(FileManager.default.fileExists(atPath: firstURL.path))
         XCTAssertEqual(try Data(contentsOf: firstURL), firstData)
 
+        // Verify strict 0700 directory and 0600 file POSIX permissions.
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: clipDir.path)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: firstURL.path)
+        XCTAssertEqual((dirAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        XCTAssertEqual((fileAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // Refuse writing into a symlinked directory.
+        let symlinkDir = tempRoot.appendingPathComponent("clip-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(atPath: symlinkDir.path, withDestinationPath: clipDir.path)
+        XCTAssertThrowsError(try TerminalClipboardTempStore.writeTemporaryPNG(firstData, directory: symlinkDir, now: now))
+
         // Updating existing file replaces content in place without creating a second file.
         let compressedData = Data([0x89, 0x50, 0x4E, 0x47, 0x02])
-        let updatedURL = try TerminalClipboardTempStore.writeTemporaryPNG(compressedData, toExistingURL: firstURL, directory: tempRoot, now: now)
+        let updatedURL = try TerminalClipboardTempStore.writeTemporaryPNG(compressedData, toExistingURL: firstURL, directory: clipDir, now: now)
         XCTAssertEqual(updatedURL, firstURL)
         XCTAssertEqual(try Data(contentsOf: firstURL), compressedData)
 
-        // Create 20 more files and verify retention cap keeps at most 16.
         for i in 1...20 {
             let t = now.addingTimeInterval(Double(i))
-            _ = try TerminalClipboardTempStore.writeTemporaryPNG(Data([UInt8(i)]), directory: tempRoot, now: t)
+            _ = try TerminalClipboardTempStore.writeTemporaryPNG(Data([UInt8(i)]), directory: clipDir, now: t)
         }
-        let remaining = try FileManager.default.contentsOfDirectory(at: tempRoot, includingPropertiesForKeys: nil)
+        let remaining = try FileManager.default.contentsOfDirectory(at: clipDir, includingPropertiesForKeys: nil)
         XCTAssertLessThanOrEqual(remaining.count, TerminalClipboardTempStore.maxRetainedFiles)
+    }
+
+    func testPremultipliedBoxBlurPreservesCleanWhiteOnTransparentEdges() {
+        // Left half opaque white (255,255,255,255), right half fully transparent (0,0,0,0).
+        // Straight-alpha blur previously created dark gray fringes (~64); premultiplied blur must keep white clean.
+        let w = 40, h = 20
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<(w / 2) {
+                let idx = (y * w + x) * 4
+                rgba[idx] = 255
+                rgba[idx + 1] = 255
+                rgba[idx + 2] = 255
+                rgba[idx + 3] = 255
+            }
+        }
+        let blurred = BoxBlurEngine.blur(PixelBufferRGBA(width: w, height: h, rgba: rgba), radius: 3)
+        let edgePx = blurred.pixel(x: w / 2, y: h / 2)
+        XCTAssertGreaterThan(edgePx.a, 20)
+        XCTAssertLessThan(edgePx.a, 240)
+        XCTAssertGreaterThanOrEqual(edgePx.r, 240)
+        XCTAssertGreaterThanOrEqual(edgePx.g, 240)
+        XCTAssertGreaterThanOrEqual(edgePx.b, 240)
+    }
+
+    func testPartiallyOutOfBoundsBlurAnnotationDoesNotStretchOrShift() throws {
+        // Create 100x60 image: left half solid red, right half solid blue.
+        let w = 100, h = 60
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                rgba[idx] = x < 50 ? 220 : 20
+                rgba[idx + 1] = 20
+                rgba[idx + 2] = x < 50 ? 20 : 220
+                rgba[idx + 3] = 255
+            }
+        }
+        let baseCG = try XCTUnwrap(PixelBufferRGBA(width: w, height: h, rgba: rgba).makeCGImage())
+        // Blur box extends 30pt past the left edge of the selection (-30..40).
+        let blurObj = AnnotationObject(
+            style: AnnotationStyle(color: RGBAColor(r: 255, g: 0, b: 0), lineWidth: 2),
+            kind: .blur(a: ASPoint(-30, 10), b: ASPoint(40, 50), blurRadius: 4, cornerRadius: 0)
+        )
+        let bakedCG = try XCTUnwrap(AnnotationRenderer.bakeOutput(
+            rawSelection: baseCG,
+            objects: [blurObj],
+            selectionOrigin: ASPoint(0, 0),
+            pixelScale: 1.0
+        ))
+        let bakedBuf = try XCTUnwrap(PixelBufferRGBA(cgImage: bakedCG))
+        // Right side (x=70) must remain untouched blue, and inside blur region (x=15) must remain red (not shifted).
+        let leftBlurPx = bakedBuf.pixel(x: 15, y: 30)
+        let rightUntouchedPx = bakedBuf.pixel(x: 75, y: 30)
+        XCTAssertGreaterThan(leftBlurPx.r, 180)
+        XCTAssertLessThan(leftBlurPx.b, 60)
+        XCTAssertGreaterThan(rightUntouchedPx.b, 180)
+        XCTAssertLessThan(rightUntouchedPx.r, 60)
+    }
+
+    func testLongshotBoundsGuardsInitialThumbnailScalingAndUndoViewportRollback() throws {
+        // Truncated buffer must return empty hashes instead of reading out of bounds.
+        XCTAssertTrue(LongshotStitcher.rowHashes(rgba: [1, 2, 3], width: 100, height: 100).isEmpty)
+
+        // Initial thumbnail must respect maxWidth / maxHeight rather than returning full-res frame.
+        let w = 400, h = 600
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                rgba[i] = UInt8((y * 3 + x) & 255)
+                rgba[i + 1] = UInt8((y * 5) & 255)
+                rgba[i + 2] = UInt8((x * 7) & 255)
+            }
+        }
+        let canvas = LongshotCanvas(width: w, frameHeight: h)
+        canvas.seed(PixelBufferRGBA(width: w, height: h, rgba: rgba))
+        let thumb = try XCTUnwrap(canvas.makeThumbnail(maxWidth: 160, maxHeight: 200))
+        XCTAssertLessThanOrEqual(thumb.width, 160)
+        XCTAssertLessThanOrEqual(thumb.height, 200)
+    }
+
+    func testCorruptConfigPreservesBackupAndClampsExtremeValues() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-cfg-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cfgURL = dir.appendingPathComponent("config.json")
+        try Data("{ invalid json !!!".utf8).write(to: cfgURL)
+        _ = AirSnipConfig.load(from: cfgURL)
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        XCTAssertTrue(files.contains { $0.lastPathComponent.contains(".corrupt-") })
+
+        // Extreme numeric values must be clamped safely during decode.
+        let extremeJSON = """
+        {
+          "defaultLineWidth": 999999999,
+          "defaultBlurRadius": 999999999,
+          "defaultFontSize": 0,
+          "defaultNumberFontSize": -50
+        }
+        """
+        try Data(extremeJSON.utf8).write(to: cfgURL)
+        let loaded = AirSnipConfig.load(from: cfgURL)
+        XCTAssertLessThanOrEqual(loaded.defaultLineWidth, 32.0)
+        XCTAssertLessThanOrEqual(loaded.defaultBlurRadius, 40.0)
+        XCTAssertGreaterThanOrEqual(loaded.defaultFontSize, 10.0)
+        XCTAssertGreaterThanOrEqual(loaded.defaultNumberFontSize, 10.0)
     }
 }

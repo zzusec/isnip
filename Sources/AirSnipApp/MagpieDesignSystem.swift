@@ -860,7 +860,8 @@ public struct MagpieSlider: View {
                     .onChanged { drag in
                         let clampedX = max(0, min(usable, drag.location.x - thumbSize * 0.5))
                         let raw = range.lowerBound + Double(clampedX / usable) * span
-                        let stepped = ((raw - range.lowerBound) / step).rounded() * step + range.lowerBound
+                        let safeStep = step.isFinite && step > 0 ? step : 1.0
+                        let stepped = ((raw - range.lowerBound) / safeStep).rounded() * safeStep + range.lowerBound
                         value = max(range.lowerBound, min(range.upperBound, stepped))
                     }
             )

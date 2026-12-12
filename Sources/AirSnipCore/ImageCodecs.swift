@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -101,11 +102,18 @@ public struct PixelBufferRGBA: Equatable, Sendable {
         self.rgba = rgba
     }
 
+    public static let maxPixelCount = 150_000_000
+
     public init?(cgImage: CGImage) {
         let w = cgImage.width
         let h = cgImage.height
         guard w > 0, h > 0 else { return nil }
-        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let (total, overflow1) = w.multipliedReportingOverflow(by: h)
+        guard !overflow1, total <= Self.maxPixelCount else { return nil }
+        let (byteCount, overflow2) = total.multipliedReportingOverflow(by: 4)
+        guard !overflow2 else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: byteCount)
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: &buf,
@@ -120,14 +128,20 @@ public struct PixelBufferRGBA: Equatable, Sendable {
         }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
         // Unpremultiply partially transparent pixels so lossless codecs preserve exact straight RGBA
-        let total = w * h
-        for i in 0..<total {
-            let a = buf[i * 4 + 3]
-            if a > 0 && a < 255 {
-                let af = Int(a)
-                buf[i * 4] = UInt8(min(255, (Int(buf[i * 4]) * 255 + af / 2) / af))
-                buf[i * 4 + 1] = UInt8(min(255, (Int(buf[i * 4 + 1]) * 255 + af / 2) / af))
-                buf[i * 4 + 2] = UInt8(min(255, (Int(buf[i * 4 + 2]) * 255 + af / 2) / af))
+        buf.withUnsafeMutableBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var idx = 0
+            let limit = total * 4
+            while idx < limit {
+                let a = base[idx + 3]
+                if a > 0 && a < 255 {
+                    let af = Int(a)
+                    let half = af >> 1
+                    base[idx] = UInt8(min(255, (Int(base[idx]) * 255 + half) / af))
+                    base[idx + 1] = UInt8(min(255, (Int(base[idx + 1]) * 255 + half) / af))
+                    base[idx + 2] = UInt8(min(255, (Int(base[idx + 2]) * 255 + half) / af))
+                }
+                idx += 4
             }
         }
         self.width = w
@@ -156,24 +170,36 @@ public struct PixelBufferRGBA: Equatable, Sendable {
     }
 
     public func makeCGImage() -> CGImage? {
-        var premul = rgba
-        let total = width * height
-        for i in 0..<total {
-            let a = Int(premul[i * 4 + 3])
-            if a < 255 {
-                if a == 0 {
-                    premul[i * 4] = 0
-                    premul[i * 4 + 1] = 0
-                    premul[i * 4 + 2] = 0
-                } else {
-                    premul[i * 4] = UInt8((Int(premul[i * 4]) * a + 127) / 255)
-                    premul[i * 4 + 1] = UInt8((Int(premul[i * 4 + 1]) * a + 127) / 255)
-                    premul[i * 4 + 2] = UInt8((Int(premul[i * 4 + 2]) * a + 127) / 255)
+        let byteCount = rgba.count
+        var data = Data(count: byteCount)
+        data.withUnsafeMutableBytes { dstRaw in
+            rgba.withUnsafeBytes { srcRaw in
+                guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let src = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                var idx = 0
+                while idx < byteCount {
+                    let a = Int(src[idx + 3])
+                    if a == 255 {
+                        dst[idx] = src[idx]
+                        dst[idx + 1] = src[idx + 1]
+                        dst[idx + 2] = src[idx + 2]
+                        dst[idx + 3] = 255
+                    } else if a == 0 {
+                        dst[idx] = 0
+                        dst[idx + 1] = 0
+                        dst[idx + 2] = 0
+                        dst[idx + 3] = 0
+                    } else {
+                        dst[idx] = UInt8((Int(src[idx]) * a + 127) / 255)
+                        dst[idx + 1] = UInt8((Int(src[idx + 1]) * a + 127) / 255)
+                        dst[idx + 2] = UInt8((Int(src[idx + 2]) * a + 127) / 255)
+                        dst[idx + 3] = UInt8(a)
+                    }
+                    idx += 4
                 }
             }
         }
-        let data = Data(premul) as CFData
-        guard let provider = CGDataProvider(data: data) else { return nil }
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         return CGImage(
             width: width,
@@ -191,20 +217,95 @@ public struct PixelBufferRGBA: Equatable, Sendable {
     }
 }
 
-/// Three-pass O(1)-per-pixel separable box blur approximating a true Gaussian kernel on CPU.
+/// Three-pass separable box blur approximating a true Gaussian kernel.
+/// Operates in premultiplied alpha space via Accelerate `vImageBoxConvolve_ARGB8888` SIMD
+/// so transparent rounded window edges never suffer dark fringing and large Retina blurs stay fast.
 public enum BoxBlurEngine {
     public static func blur(_ source: PixelBufferRGBA, radius: Int) -> PixelBufferRGBA {
         let r = max(1, min(96, radius))
-        var src = source.rgba
-        var dst = [UInt8](repeating: 0, count: src.count)
         let w = source.width
         let h = source.height
+        let byteCount = source.rgba.count
 
-        for _ in 0..<3 {
-            horizontalPass(src: src, dst: &dst, width: w, height: h, radius: r)
-            verticalPass(src: dst, dst: &src, width: w, height: h, radius: r)
+        // Premultiply before blurring so transparent pixels contribute zero color bleed (prevents dark fringes).
+        var src = [UInt8](repeating: 0, count: byteCount)
+        var hasTransparency = false
+        source.rgba.withUnsafeBufferPointer { inPtr in
+            src.withUnsafeMutableBufferPointer { outPtr in
+                guard let ib = inPtr.baseAddress, let ob = outPtr.baseAddress else { return }
+                var idx = 0
+                while idx < byteCount {
+                    let a = Int(ib[idx + 3])
+                    if a == 255 {
+                        ob[idx] = ib[idx]
+                        ob[idx + 1] = ib[idx + 1]
+                        ob[idx + 2] = ib[idx + 2]
+                        ob[idx + 3] = 255
+                    } else if a == 0 {
+                        hasTransparency = true
+                        ob[idx] = 0; ob[idx + 1] = 0; ob[idx + 2] = 0; ob[idx + 3] = 0
+                    } else {
+                        hasTransparency = true
+                        ob[idx] = UInt8((Int(ib[idx]) * a + 127) / 255)
+                        ob[idx + 1] = UInt8((Int(ib[idx + 1]) * a + 127) / 255)
+                        ob[idx + 2] = UInt8((Int(ib[idx + 2]) * a + 127) / 255)
+                        ob[idx + 3] = UInt8(a)
+                    }
+                    idx += 4
+                }
+            }
         }
-        return PixelBufferRGBA(width: w, height: h, rgba: src)
+
+        var dst = [UInt8](repeating: 0, count: byteCount)
+        let kernel = UInt32(r * 2 + 1)
+        let rowBytes = w * 4
+        var vImageOK = false
+
+        src.withUnsafeMutableBytes { sRaw in
+            dst.withUnsafeMutableBytes { dRaw in
+                guard let sBase = sRaw.baseAddress, let dBase = dRaw.baseAddress else { return }
+                var bufA = vImage_Buffer(data: sBase, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: rowBytes)
+                var bufB = vImage_Buffer(data: dBase, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: rowBytes)
+                let flags = vImage_Flags(kvImageEdgeExtend)
+                let e1 = vImageBoxConvolve_ARGB8888(&bufA, &bufB, nil, 0, 0, kernel, kernel, nil, flags)
+                let e2 = e1 == kvImageNoError ? vImageBoxConvolve_ARGB8888(&bufB, &bufA, nil, 0, 0, kernel, kernel, nil, flags) : e1
+                let e3 = e2 == kvImageNoError ? vImageBoxConvolve_ARGB8888(&bufA, &bufB, nil, 0, 0, kernel, kernel, nil, flags) : e2
+                vImageOK = (e3 == kvImageNoError)
+            }
+        }
+
+        var resultBytes: [UInt8]
+        if vImageOK {
+            resultBytes = dst
+        } else {
+            for _ in 0..<3 {
+                horizontalPass(src: src, dst: &dst, width: w, height: h, radius: r)
+                verticalPass(src: dst, dst: &src, width: w, height: h, radius: r)
+            }
+            resultBytes = src
+        }
+
+        // Convert back to straight RGBA expected by PixelBufferRGBA consumers.
+        if hasTransparency {
+            resultBytes.withUnsafeMutableBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return }
+                var idx = 0
+                while idx < byteCount {
+                    let a = base[idx + 3]
+                    if a > 0 && a < 255 {
+                        let af = Int(a)
+                        let half = af >> 1
+                        base[idx] = UInt8(min(255, (Int(base[idx]) * 255 + half) / af))
+                        base[idx + 1] = UInt8(min(255, (Int(base[idx + 1]) * 255 + half) / af))
+                        base[idx + 2] = UInt8(min(255, (Int(base[idx + 2]) * 255 + half) / af))
+                    } else if a == 0 {
+                        base[idx] = 0; base[idx + 1] = 0; base[idx + 2] = 0
+                    }
+                    idx += 4
+                }
+            }
+        }
+        return PixelBufferRGBA(width: w, height: h, rgba: resultBytes)
     }
 
     private static func horizontalPass(src: [UInt8], dst: inout [UInt8], width: Int, height: Int, radius: Int) {
@@ -366,21 +467,29 @@ public enum PngSmartCompressor {
     }
 
     public static func resolveHelperBinary(named name: String) -> URL? {
+        guard !name.isEmpty, !name.contains("/"), !name.contains("..") else { return nil }
         let fm = FileManager.default
-        var candidates: [URL] = []
+        let isPackagedApp = Bundle.main.bundleURL.path.hasSuffix(".app")
 
-        if let envDir = ProcessInfo.processInfo.environment["ISNIP_HELPERS_DIR"] ?? ProcessInfo.processInfo.environment["AIRSNIP_HELPERS_DIR"], !envDir.isEmpty {
-            candidates.append(URL(fileURLWithPath: envDir, isDirectory: true).appendingPathComponent(name))
-        }
-
+        // In packaged `.app` bundles, strictly trust only the signed helper inside `Contents/Helpers`
+        // so untrusted environment variables cannot hijack high-TCC-privilege execution.
         let bundleHelpers = Bundle.main.bundleURL
             .appendingPathComponent("Contents", isDirectory: true)
             .appendingPathComponent("Helpers", isDirectory: true)
             .appendingPathComponent(name)
-        candidates.append(bundleHelpers)
+        if fm.isExecutableFile(atPath: bundleHelpers.path) {
+            return bundleHelpers
+        }
+        if isPackagedApp {
+            return nil
+        }
 
-        // Source-tree fallback (used during `swift test` and local CLI development):
-        // #filePath = .../Sources/AirSnipCore/ImageCodecs.swift -> .../Vendor/Helpers/<name>
+        // Development / `swift test` fallbacks (never reached in packaged `.app` bundles).
+        var candidates: [URL] = []
+        if let envDir = ProcessInfo.processInfo.environment["ISNIP_HELPERS_DIR"] ?? ProcessInfo.processInfo.environment["AIRSNIP_HELPERS_DIR"], !envDir.isEmpty {
+            candidates.append(URL(fileURLWithPath: envDir, isDirectory: true).appendingPathComponent(name))
+        }
+        #if DEBUG
         let sourceRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -391,7 +500,7 @@ public enum PngSmartCompressor {
                 .appendingPathComponent("Helpers", isDirectory: true)
                 .appendingPathComponent(name)
         )
-
+        #endif
         candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/\(name)"))
         candidates.append(URL(fileURLWithPath: "/usr/local/bin/\(name)"))
 
@@ -446,7 +555,7 @@ public enum PngSmartCompressor {
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("isnip-png-\(UUID().uuidString)", isDirectory: true)
         do {
-            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch {
             return PngCompressionResult(
                 data: rawPngData,
@@ -785,7 +894,8 @@ public enum VP8LLosslessEncoder {
                 let right: Int
             }
             var nodes: [Node] = active.map {
-                Node(weight: max(1, ($0.element + scale - 1) / scale), symbol: $0.offset, left: -1, right: -1)
+                let scaled = ($0.element / scale) + (($0.element % scale) > 0 ? 1 : 0)
+                return Node(weight: max(1, scaled), symbol: $0.offset, left: -1, right: -1)
             }
             var available = Array(0..<nodes.count)
             while available.count > 1 {
@@ -811,6 +921,9 @@ public enum VP8LLosslessEncoder {
             dfs(available[0], 0)
             if maxDepth <= maxBits {
                 return lengths
+            }
+            if scale >= (Int.max >> 2) {
+                return lengths.map { $0 > 0 ? min($0, maxBits) : 0 }
             }
             scale *= 2
         }
@@ -919,7 +1032,8 @@ public enum VP8LLosslessEncoder {
     private static func makeMinimalDPIExifPayload(dpi: Double) -> [UInt8] {
         // Minimal little-endian TIFF/EXIF IFD0 (66 bytes) storing XResolution (0x011A), YResolution (0x011B),
         // and ResolutionUnit = 2 (inches, 0x0128) so macOS ImageIO / Preview / NSImage honor Retina DPI on WebP too.
-        let num = UInt32(max(72000, Int((dpi * 1000.0).rounded())))
+        let safeDPI = dpi.isFinite ? min(1_000_000.0, max(72.0, dpi)) : 144.0
+        let num = UInt32(max(72000, Int((safeDPI * 1000.0).rounded())))
         let den: UInt32 = 1000
         var bytes: [UInt8] = [
             0x49, 0x49, 0x2A, 0x00, // "II*\0"

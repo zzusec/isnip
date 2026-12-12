@@ -15,12 +15,13 @@ public struct OCRWorkerRequestHeader: Codable, Equatable, Sendable {
         self.detectBarcodes = detectBarcodes
     }
 
-    public var expectedPayloadBytes: Int {
-        guard width > 0, height > 0 else { return 0 }
+    /// Returns `nil` when dimensions are non-positive or byte count overflows `Int`.
+    public var expectedPayloadBytes: Int? {
+        guard width > 0, height > 0 else { return nil }
         let (pixels, overflow1) = width.multipliedReportingOverflow(by: height)
-        if overflow1 { return 0 }
+        if overflow1 { return nil }
         let (bytes, overflow2) = pixels.multipliedReportingOverflow(by: 4)
-        return overflow2 ? 0 : bytes
+        return overflow2 || bytes <= 0 ? nil : bytes
     }
 }
 
@@ -63,8 +64,10 @@ public enum OCRWorkerFrameCodec {
 
     public static func encodeRequest(header: OCRWorkerRequestHeader, rgbaData: Data) throws -> Data {
         let headerJSON = try JSONEncoder().encode(header)
-        guard headerJSON.count <= maxHeaderBytes,
-              rgbaData.count == header.expectedPayloadBytes,
+        guard let expectedBytes = header.expectedPayloadBytes,
+              expectedBytes > 0,
+              headerJSON.count <= maxHeaderBytes,
+              rgbaData.count == expectedBytes,
               rgbaData.count <= maxPayloadBytes else {
             throw NSError(domain: "iSnip.OCRWorker", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: "Invalid OCR worker request dimensions or payload size"
@@ -81,16 +84,22 @@ public enum OCRWorkerFrameCodec {
     }
 
     public static func decodeRequest(from data: Data) -> (header: OCRWorkerRequestHeader, rgbaData: Data)? {
-        guard data.count >= 12 else { return nil }
-        guard readUInt32BE(data, offset: 0) == requestMagic else { return nil }
-        let headerLen = Int(readUInt32BE(data, offset: 4))
-        guard headerLen > 0, headerLen <= maxHeaderBytes, data.count >= 12 + headerLen else { return nil }
-        let headerSlice = data.subdata(in: 8..<(8 + headerLen))
-        guard let header = try? JSONDecoder().decode(OCRWorkerRequestHeader.self, from: headerSlice) else {
+        guard data.count >= 12,
+              readUInt32BE(data, offset: 0) == requestMagic,
+              let rawHeaderLen = readUInt32BE(data, offset: 4) else {
             return nil
         }
-        let payloadLen = Int(readUInt32BE(data, offset: 8 + headerLen))
-        guard payloadLen == header.expectedPayloadBytes,
+        let headerLen = Int(rawHeaderLen)
+        guard headerLen > 0, headerLen <= maxHeaderBytes, data.count >= 12 + headerLen else { return nil }
+        let headerSlice = data.subdata(in: 8..<(8 + headerLen))
+        guard let header = try? JSONDecoder().decode(OCRWorkerRequestHeader.self, from: headerSlice),
+              let expectedBytes = header.expectedPayloadBytes,
+              expectedBytes > 0,
+              let rawPayloadLen = readUInt32BE(data, offset: 8 + headerLen) else {
+            return nil
+        }
+        let payloadLen = Int(rawPayloadLen)
+        guard payloadLen == expectedBytes,
               payloadLen <= maxPayloadBytes,
               data.count == 12 + headerLen + payloadLen else {
             return nil
@@ -115,8 +124,12 @@ public enum OCRWorkerFrameCodec {
     }
 
     public static func decodeResponse(from data: Data) -> OCRWorkerResponsePayload? {
-        guard data.count >= 8, readUInt32BE(data, offset: 0) == responseMagic else { return nil }
-        let len = Int(readUInt32BE(data, offset: 4))
+        guard data.count >= 8,
+              readUInt32BE(data, offset: 0) == responseMagic,
+              let rawLen = readUInt32BE(data, offset: 4) else {
+            return nil
+        }
+        let len = Int(rawLen)
         guard len > 0, len <= maxResponseBytes, data.count == 8 + len else { return nil }
         let body = data.subdata(in: 8..<data.count)
         return try? JSONDecoder().decode(OCRWorkerResponsePayload.self, from: body)
@@ -127,7 +140,8 @@ public enum OCRWorkerFrameCodec {
         withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
     }
 
-    public static func readUInt32BE(_ data: Data, offset: Int) -> UInt32 {
+    public static func readUInt32BE(_ data: Data, offset: Int) -> UInt32? {
+        guard offset >= 0, offset <= data.count - 4 else { return nil }
         let b0 = UInt32(data[data.startIndex + offset]) << 24
         let b1 = UInt32(data[data.startIndex + offset + 1]) << 16
         let b2 = UInt32(data[data.startIndex + offset + 2]) << 8
@@ -144,7 +158,7 @@ public enum OCRWorkerImageCodec {
         let (pixels, overflow1) = width.multipliedReportingOverflow(by: height)
         guard !overflow1 else { return nil }
         let (byteCount, overflow2) = pixels.multipliedReportingOverflow(by: 4)
-        guard !overflow2, byteCount <= OCRWorkerFrameCodec.maxPayloadBytes else { return nil }
+        guard !overflow2, byteCount > 0, byteCount <= OCRWorkerFrameCodec.maxPayloadBytes else { return nil }
 
         var data = Data(count: byteCount)
         let ok = data.withUnsafeMutableBytes { rawBuf -> Bool in
@@ -170,8 +184,12 @@ public enum OCRWorkerImageCodec {
 
     public static func makeCGImage(rgba: Data, width: Int, height: Int) -> CGImage? {
         guard width > 0, height > 0 else { return nil }
-        let expected = width * height * 4
-        guard rgba.count == expected else { return nil }
+        let (pixels, overflow1) = width.multipliedReportingOverflow(by: height)
+        guard !overflow1 else { return nil }
+        let (expected, overflow2) = pixels.multipliedReportingOverflow(by: 4)
+        guard !overflow2, expected > 0, expected <= OCRWorkerFrameCodec.maxPayloadBytes, rgba.count == expected else {
+            return nil
+        }
         guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
@@ -192,14 +210,21 @@ public enum OCRWorkerImageCodec {
 }
 
 public enum OCRWorkerPipeIO {
-    public static func waitReadable(fd: Int32, timeoutMs: Int32) -> Bool {
+    private static func remainingMilliseconds(until deadline: TimeInterval) -> Int32 {
+        let deltaMs = ((deadline - ProcessInfo.processInfo.systemUptime) * 1000.0).rounded(.up)
+        if !deltaMs.isFinite || deltaMs <= 0 { return 0 }
+        return Int32(clamping: Int64(min(deltaMs, Double(Int32.max))))
+    }
+
+    public static func waitEvents(fd: Int32, events: Int16, timeoutMs: Int32) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + Double(max(0, timeoutMs)) / 1000.0
         while true {
-            let remainingMs = Int32(max(0, ((deadline - ProcessInfo.processInfo.systemUptime) * 1000.0).rounded(.up)))
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remainingMs = remainingMilliseconds(until: deadline)
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
             let rc = poll(&pfd, 1, remainingMs)
             if rc > 0 {
-                return (pfd.revents & Int16(POLLIN)) != 0
+                if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 { return false }
+                return (pfd.revents & events) != 0
             }
             if rc == 0 {
                 return false
@@ -212,6 +237,10 @@ public enum OCRWorkerPipeIO {
         }
     }
 
+    public static func waitReadable(fd: Int32, timeoutMs: Int32) -> Bool {
+        waitEvents(fd: fd, events: Int16(POLLIN), timeoutMs: timeoutMs)
+    }
+
     public static func readExact(fd: Int32, count: Int, timeoutMs: Int32) -> Data? {
         guard count >= 0 else { return nil }
         if count == 0 { return Data() }
@@ -220,7 +249,7 @@ public enum OCRWorkerPipeIO {
         let deadline = ProcessInfo.processInfo.systemUptime + Double(max(0, timeoutMs)) / 1000.0
 
         while received < count {
-            let remainingMs = Int32(max(0, ((deadline - ProcessInfo.processInfo.systemUptime) * 1000.0).rounded(.up)))
+            let remainingMs = remainingMilliseconds(until: deadline)
             if remainingMs <= 0 { return nil }
             guard waitReadable(fd: fd, timeoutMs: remainingMs) else { return nil }
             let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
@@ -240,12 +269,17 @@ public enum OCRWorkerPipeIO {
         return buffer
     }
 
-    public static func writeAll(fd: Int32, data: Data) -> Bool {
+    /// Writes the full buffer with per-chunk `POLLOUT` timeout protection so a hung peer cannot block forever.
+    public static func writeAll(fd: Int32, data: Data, timeoutMs: Int32 = 10_000) -> Bool {
         if data.isEmpty { return true }
         var written = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(max(0, timeoutMs)) / 1000.0
         return data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             while written < data.count {
+                let remainingMs = remainingMilliseconds(until: deadline)
+                if remainingMs <= 0 { return false }
+                guard waitEvents(fd: fd, events: Int16(POLLOUT), timeoutMs: remainingMs) else { return false }
                 let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
                 if n > 0 {
                     written += n
@@ -266,18 +300,22 @@ public enum OCRWorkerPipeIO {
     ) -> (header: OCRWorkerRequestHeader, rgbaData: Data)? {
         guard waitReadable(fd: fd, timeoutMs: idleTimeoutMs),
               let prefix = readExact(fd: fd, count: 8, timeoutMs: bodyTimeoutMs),
-              OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 0) == OCRWorkerFrameCodec.requestMagic else {
+              OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 0) == OCRWorkerFrameCodec.requestMagic,
+              let rawHeaderLen = OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 4) else {
             return nil
         }
-        let headerLen = Int(OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 4))
+        let headerLen = Int(rawHeaderLen)
         guard headerLen > 0, headerLen <= OCRWorkerFrameCodec.maxHeaderBytes,
               let headerJSON = readExact(fd: fd, count: headerLen, timeoutMs: bodyTimeoutMs),
               let header = try? JSONDecoder().decode(OCRWorkerRequestHeader.self, from: headerJSON),
-              let payloadLenData = readExact(fd: fd, count: 4, timeoutMs: bodyTimeoutMs) else {
+              let expectedBytes = header.expectedPayloadBytes,
+              expectedBytes > 0,
+              let payloadLenData = readExact(fd: fd, count: 4, timeoutMs: bodyTimeoutMs),
+              let rawPayloadLen = OCRWorkerFrameCodec.readUInt32BE(payloadLenData, offset: 0) else {
             return nil
         }
-        let payloadLen = Int(OCRWorkerFrameCodec.readUInt32BE(payloadLenData, offset: 0))
-        guard payloadLen == header.expectedPayloadBytes,
+        let payloadLen = Int(rawPayloadLen)
+        guard payloadLen == expectedBytes,
               payloadLen <= OCRWorkerFrameCodec.maxPayloadBytes,
               let rgba = readExact(fd: fd, count: payloadLen, timeoutMs: bodyTimeoutMs) else {
             return nil
@@ -287,10 +325,11 @@ public enum OCRWorkerPipeIO {
 
     public static func readResponseFrame(fd: Int32, timeoutMs: Int32) -> OCRWorkerResponsePayload? {
         guard let prefix = readExact(fd: fd, count: 8, timeoutMs: timeoutMs),
-              OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 0) == OCRWorkerFrameCodec.responseMagic else {
+              OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 0) == OCRWorkerFrameCodec.responseMagic,
+              let rawBodyLen = OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 4) else {
             return nil
         }
-        let bodyLen = Int(OCRWorkerFrameCodec.readUInt32BE(prefix, offset: 4))
+        let bodyLen = Int(rawBodyLen)
         guard bodyLen > 0, bodyLen <= OCRWorkerFrameCodec.maxResponseBytes,
               let body = readExact(fd: fd, count: bodyLen, timeoutMs: timeoutMs) else {
             return nil

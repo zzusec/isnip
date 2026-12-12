@@ -1112,18 +1112,23 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         self.activeColorIndex = max(0, min(ColorPalette.swatchCount - 1, try c.decodeIfPresent(Int.self, forKey: .activeColorIndex) ?? d.activeColorIndex))
         self.lastTool = try c.decodeIfPresent(AnnotationTool.self, forKey: .lastTool) ?? d.lastTool
         let rawLineWidth = try c.decodeIfPresent(Double.self, forKey: .defaultLineWidth)
+        let resolvedLineWidth: Double
         if !alreadyMigratedV2 && rawLineWidth == 4.0 {
-            self.defaultLineWidth = 2.0
+            resolvedLineWidth = 2.0
         } else {
-            self.defaultLineWidth = rawLineWidth ?? d.defaultLineWidth
+            resolvedLineWidth = rawLineWidth ?? d.defaultLineWidth
         }
+        self.defaultLineWidth = resolvedLineWidth.isFinite ? max(1.0, min(32.0, resolvedLineWidth)) : d.defaultLineWidth
         self.defaultFillEnabled = try c.decodeIfPresent(Bool.self, forKey: .defaultFillEnabled) ?? d.defaultFillEnabled
-        self.defaultBlurRadius = try c.decodeIfPresent(Double.self, forKey: .defaultBlurRadius) ?? d.defaultBlurRadius
-        self.defaultFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? d.defaultFontSize
+        let rawBlur = try c.decodeIfPresent(Double.self, forKey: .defaultBlurRadius) ?? d.defaultBlurRadius
+        self.defaultBlurRadius = rawBlur.isFinite ? max(2.0, min(40.0, rawBlur)) : d.defaultBlurRadius
+        let rawFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? d.defaultFontSize
+        self.defaultFontSize = rawFontSize.isFinite ? max(10.0, min(96.0, rawFontSize)) : d.defaultFontSize
         self.defaultFontFamily = try c.decodeIfPresent(String.self, forKey: .defaultFontFamily) ?? d.defaultFontFamily
         self.defaultFontBold = try c.decodeIfPresent(Bool.self, forKey: .defaultFontBold) ?? d.defaultFontBold
         self.defaultFontItalic = try c.decodeIfPresent(Bool.self, forKey: .defaultFontItalic) ?? d.defaultFontItalic
-        self.defaultNumberFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultNumberFontSize) ?? d.defaultNumberFontSize
+        let rawNumFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultNumberFontSize) ?? d.defaultNumberFontSize
+        self.defaultNumberFontSize = rawNumFontSize.isFinite ? max(10.0, min(72.0, rawNumFontSize)) : d.defaultNumberFontSize
         self.styleDefaultsMigratedV2 = true
         self.windowSnap = try c.decodeIfPresent(Bool.self, forKey: .windowSnap) ?? d.windowSnap
         self.windowCaptureShadow = try c.decodeIfPresent(Bool.self, forKey: .windowCaptureShadow) ?? d.windowCaptureShadow
@@ -1167,8 +1172,16 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
                 try? fm.copyItem(at: legacy, to: url)
             }
         }
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(AirSnipConfig.self, from: data) else {
+        guard let data = try? Data(contentsOf: url) else {
+            return AirSnipConfig()
+        }
+        guard let decoded = try? JSONDecoder().decode(AirSnipConfig.self, from: data) else {
+            // Preserve corrupt configuration for manual recovery instead of silently overwriting it on next save.
+            let backupURL = url.deletingPathExtension()
+                .appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970)).json")
+            if !fm.fileExists(atPath: backupURL.path) {
+                try? fm.copyItem(at: url, to: backupURL)
+            }
             return AirSnipConfig()
         }
         var sanitized = decoded
@@ -1178,6 +1191,10 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         sanitized.activeColorIndex = max(0, min(ColorPalette.swatchCount - 1, sanitized.activeColorIndex))
         sanitized.pinMaxCount = max(1, min(50, sanitized.pinMaxCount))
         sanitized.longshotMaxHeight = max(2000, min(100000, sanitized.longshotMaxHeight))
+        sanitized.defaultLineWidth = sanitized.defaultLineWidth.isFinite ? max(1.0, min(32.0, sanitized.defaultLineWidth)) : 2.0
+        sanitized.defaultBlurRadius = sanitized.defaultBlurRadius.isFinite ? max(2.0, min(40.0, sanitized.defaultBlurRadius)) : 12.0
+        sanitized.defaultFontSize = sanitized.defaultFontSize.isFinite ? max(10.0, min(96.0, sanitized.defaultFontSize)) : 22.0
+        sanitized.defaultNumberFontSize = sanitized.defaultNumberFontSize.isFinite ? max(10.0, min(72.0, sanitized.defaultNumberFontSize)) : 18.0
         if let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            ((rawObj["styleDefaultsMigratedV2"] as? Bool) != true || (rawObj["hotkeyDefaultsMigratedV2"] as? Bool) != true) {
             try? sanitized.save(to: url)

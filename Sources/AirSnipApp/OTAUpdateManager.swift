@@ -36,7 +36,24 @@ public enum OTAUpdatePhase: Equatable {
     }
 }
 
-/// Streams a remote file to disk with real-time progress reporting and cooperative cancellation.
+/// Validates every HTTP redirect against the strict HTTPS GitHub allowlist.
+private final class OTATrustedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = request.url, ReleaseAssetSelector.isTrustedHTTPSDownloadURL(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
+/// Streams a remote file to disk with redirect validation, live progress reporting, and race-free cancellation.
 private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let onProgress: @Sendable (Double, Int64, Int64) -> Void
@@ -44,6 +61,7 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
     private let lock = NSLock()
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
+    private var isCancelled = false
 
     init(destinationURL: URL, onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void) {
         self.destinationURL = destinationURL
@@ -51,23 +69,33 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
     }
 
     func download(from url: URL) async throws -> URL {
-        try await withTaskCancellationHandler {
+        guard ReleaseAssetSelector.isTrustedHTTPSDownloadURL(url) else {
+            throw NSError(domain: "iSnip.OTA", code: 19, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("拒绝不受信任的更新下载地址。", "Rejected untrusted update download URL.")
+            ])
+        }
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                lock.withLock {
+                let shouldStart = lock.withLock { () -> Bool in
+                    if isCancelled { return false }
                     self.continuation = cont
-                }
-                let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 20
-                cfg.timeoutIntervalForResource = 300
-                let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-                var req = URLRequest(url: url)
-                req.setValue("iSnip/\(UpdateChecker.currentVersion)", forHTTPHeaderField: "User-Agent")
-                let t = s.downloadTask(with: req)
-                lock.withLock {
+                    let cfg = URLSessionConfiguration.ephemeral
+                    cfg.timeoutIntervalForRequest = 20
+                    cfg.timeoutIntervalForResource = 300
+                    let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+                    var req = URLRequest(url: url)
+                    req.setValue("iSnip/\(UpdateChecker.currentVersion)", forHTTPHeaderField: "User-Agent")
+                    let t = s.downloadTask(with: req)
                     self.session = s
                     self.task = t
+                    return true
                 }
-                t.resume()
+                if !shouldStart {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                let t = lock.withLock { self.task }
+                t?.resume()
             }
         } onCancel: {
             self.cancel()
@@ -75,9 +103,19 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
     }
 
     func cancel() {
-        let (t, s) = lock.withLock { (task, session) }
+        let (t, s, cont) = lock.withLock { () -> (URLSessionDownloadTask?, URLSession?, CheckedContinuation<URL, Error>?) in
+            isCancelled = true
+            let task = self.task
+            let sess = self.session
+            let c = self.continuation
+            self.task = nil
+            self.session = nil
+            self.continuation = nil
+            return (task, sess, c)
+        }
         t?.cancel()
         s?.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
     }
 
     private func finish(with result: Result<URL, Error>) {
@@ -91,6 +129,20 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
         }
         s?.finishTasksAndInvalidate()
         cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = request.url, ReleaseAssetSelector.isTrustedHTTPSDownloadURL(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
     }
 
     func urlSession(
@@ -122,6 +174,7 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
                 try fm.removeItem(at: destinationURL)
             }
             try fm.moveItem(at: location, to: destinationURL)
+            _ = chmod(destinationURL.path, 0o600)
             finish(with: .success(destinationURL))
         } catch {
             finish(with: .failure(error))
@@ -130,7 +183,11 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        finish(with: .failure(error))
+        if (error as? URLError)?.code == .cancelled {
+            finish(with: .failure(CancellationError()))
+        } else {
+            finish(with: .failure(error))
+        }
     }
 }
 
@@ -145,6 +202,8 @@ public final class OTAUpdateManager: ObservableObject {
     private var periodicTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var lastCheckDate: Date = .distantPast
+    private var isCheckingInFlight = false
+    private var installGeneration: UInt64 = 0
     private var autoPromptedVersions: Set<String> = []
     private var activeTask: Task<Void, Never>?
     private var activeDownloadClient: OTADownloadClient?
@@ -227,7 +286,10 @@ public final class OTAUpdateManager: ObservableObject {
     }
 
     public func performCheck(userInitiated: Bool) async {
-        guard !phase.isBusy else { return }
+        guard !phase.isBusy, !isCheckingInFlight else { return }
+        isCheckingInFlight = true
+        defer { isCheckingInFlight = false }
+
         let lang = appController?.config.language ?? appLanguage
         appLanguage = lang
         lastCheckDate = Date()
@@ -238,6 +300,11 @@ public final class OTAUpdateManager: ObservableObject {
         }
 
         let result = await UpdateChecker.checkLatest()
+        // Never clobber an active download/verification/install started while a background check was in flight.
+        if !userInitiated && phase.isBusy {
+            return
+        }
+
         switch result {
         case .success(let rel?):
             availableRelease = rel
@@ -289,48 +356,60 @@ public final class OTAUpdateManager: ObservableObject {
             return
         }
 
+        installGeneration &+= 1
+        let myGen = installGeneration
         let targetAppURL = Bundle.main.bundleURL.standardizedFileURL
         phase = .downloading(release: release, progress: 0, writtenBytes: 0, totalBytes: -1)
 
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let stageRoot = FileManager.default.temporaryDirectory
-                .appendingPathComponent("isnip-ota-\(UUID().uuidString)", isDirectory: true)
+            let stageRoot: URL
             do {
-                try FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true)
-
-                // 1) Fetch authoritative .sha256 sidecar from GitHub Release
-                var shaReq = URLRequest(url: shaURL)
-                shaReq.timeoutInterval = 15
-                shaReq.cachePolicy = .reloadIgnoringLocalCacheData
-                shaReq.setValue("iSnip/\(UpdateChecker.currentVersion)", forHTTPHeaderField: "User-Agent")
-                let (shaData, shaResp) = try await URLSession.shared.data(for: shaReq)
-                if let http = shaResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    throw NSError(domain: "iSnip.OTA", code: http.statusCode, userInfo: [
-                        NSLocalizedDescriptionKey: L10n.tr("无法获取校验文件（HTTP \(http.statusCode)）", "Failed to fetch checksum (HTTP \(http.statusCode))")
-                    ])
+                stageRoot = try Self.makePrivateStagingDirectory()
+            } catch {
+                if self.installGeneration == myGen {
+                    self.phase = .failed(release: release, message: error.localizedDescription)
                 }
-                guard let shaText = String(data: shaData, encoding: .utf8),
-                      let expectedSHA = OTAChecksumParser.parseSHA256Hex(from: shaText) else {
+                return
+            }
+
+            do {
+                // 1) Fetch authoritative .sha256 sidecar with strict HTTPS redirect validation
+                let shaText = try await Self.fetchTrustedText(from: shaURL)
+                guard let expectedSHA = OTAChecksumParser.parseSHA256Hex(from: shaText) else {
                     throw NSError(domain: "iSnip.OTA", code: 20, userInfo: [
                         NSLocalizedDescriptionKey: L10n.tr("校验文件格式无效", "Invalid checksum format")
                     ])
                 }
+                try Task.checkCancellation()
 
-                // 2) Stream ZIP archive to temporary staging directory with live progress
+                // 2) Stream ZIP archive to private 0700 staging directory with live progress
                 let zipFileURL = stageRoot.appendingPathComponent("iSnip-\(release.version).zip")
                 let client = OTADownloadClient(destinationURL: zipFileURL) { [weak self] frac, written, total in
                     Task { @MainActor [weak self] in
-                        guard let self, case .downloading(let rel, _, _, _) = self.phase else { return }
+                        guard let self, self.installGeneration == myGen,
+                              case .downloading(let rel, _, _, _) = self.phase else { return }
                         self.phase = .downloading(release: rel, progress: frac, writtenBytes: written, totalBytes: total)
                     }
                 }
+                guard self.installGeneration == myGen else {
+                    try? FileManager.default.removeItem(at: stageRoot)
+                    return
+                }
                 self.activeDownloadClient = client
-                defer { self.activeDownloadClient = nil }
+                defer {
+                    if self.installGeneration == myGen {
+                        self.activeDownloadClient = nil
+                    }
+                }
                 _ = try await client.download(from: zipURL)
                 try Task.checkCancellation()
+                guard self.installGeneration == myGen else {
+                    try? FileManager.default.removeItem(at: stageRoot)
+                    return
+                }
 
-                // 3) Verify SHA-256 + extract + verify bundle metadata + verify codesign & TeamID off main thread
+                // 3) Verify SHA-256 + extract + verify bundle metadata/symlinks + verify codesign & TeamID off main thread
                 self.phase = .verifying(release: release)
                 let stagedAppURL = try await Task.detached(priority: .userInitiated) {
                     try Self.verifyAndExtractArchive(
@@ -342,6 +421,10 @@ public final class OTAUpdateManager: ObservableObject {
                     )
                 }.value
                 try Task.checkCancellation()
+                guard self.installGeneration == myGen else {
+                    try? FileManager.default.removeItem(at: stageRoot)
+                    return
+                }
 
                 // 4) Launch detached atomic swap script and gracefully terminate current process
                 self.phase = .installing(release: release)
@@ -359,16 +442,27 @@ public final class OTAUpdateManager: ObservableObject {
                 }
             } catch is CancellationError {
                 try? FileManager.default.removeItem(at: stageRoot)
-                self.phase = .ready(release)
+                if self.installGeneration == myGen {
+                    self.phase = .ready(release)
+                }
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                try? FileManager.default.removeItem(at: stageRoot)
+                if self.installGeneration == myGen {
+                    self.phase = .ready(release)
+                }
             } catch {
                 try? FileManager.default.removeItem(at: stageRoot)
-                self.phase = .failed(release: release, message: error.localizedDescription)
+                if self.installGeneration == myGen {
+                    self.phase = .failed(release: release, message: error.localizedDescription)
+                }
             }
         }
     }
 
     public func cancelDownload() {
+        installGeneration &+= 1
         activeDownloadClient?.cancel()
+        activeDownloadClient = nil
         activeTask?.cancel()
         activeTask = nil
         if let rel = phase.associatedRelease ?? availableRelease {
@@ -384,7 +478,12 @@ public final class OTAUpdateManager: ObservableObject {
     }
 
     public func openManualDownload(for release: UpdateReleaseInfo) {
-        NSWorkspace.shared.open(release.downloadURL ?? release.htmlURL)
+        let candidate = release.downloadURL ?? release.htmlURL
+        if ReleaseAssetSelector.isTrustedHTTPSDownloadURL(candidate) {
+            NSWorkspace.shared.open(candidate)
+        } else if let fallback = URL(string: "https://github.com/\(UpdateChecker.releaseRepo)/releases") {
+            NSWorkspace.shared.open(fallback)
+        }
         dismissWindow()
     }
 
@@ -476,6 +575,42 @@ public final class OTAUpdateManager: ObservableObject {
 
     // MARK: - Verification & Atomic Install Engine
 
+    private nonisolated static func makePrivateStagingDirectory() throws -> URL {
+        let fm = FileManager.default
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Caches", isDirectory: true)
+        let otaBase = caches
+            .appendingPathComponent("io.zzusec.airsnip", isDirectory: true)
+            .appendingPathComponent("ota", isDirectory: true)
+        try fm.createDirectory(at: otaBase, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stage = otaBase.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return stage
+    }
+
+    private nonisolated static func fetchTrustedText(from url: URL) async throws -> String {
+        guard ReleaseAssetSelector.isTrustedHTTPSDownloadURL(url) else {
+            throw NSError(domain: "iSnip.OTA", code: 19, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("拒绝不受信任的校验文件地址。", "Rejected untrusted checksum URL.")
+            ])
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        let delegate = OTATrustedRedirectDelegate()
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("iSnip/\(UpdateChecker.currentVersion)", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(domain: "iSnip.OTA", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("无法获取校验文件（HTTP \(http.statusCode)）", "Failed to fetch checksum (HTTP \(http.statusCode))")
+            ])
+        }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
     nonisolated static func verifyAndExtractArchive(
         zipFileURL: URL,
         expectedSHA256: String,
@@ -491,7 +626,11 @@ public final class OTAUpdateManager: ObservableObject {
         }
 
         let extractDir = stageRoot.appendingPathComponent("extracted", isDirectory: true)
-        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: extractDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         try runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipFileURL.path, extractDir.path])
 
         let candidateApp = extractDir.appendingPathComponent("iSnip.app")
@@ -511,10 +650,10 @@ public final class OTAUpdateManager: ObservableObject {
         // Verify code signature integrity of the extracted bundle
         try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", candidateApp.path])
 
-        // Ensure TeamIdentifier matches the currently running app bundle so TCC grants are preserved
-        let currentTeam = readTeamIdentifier(of: currentAppURL)
-        let candidateTeam = readTeamIdentifier(of: candidateApp)
-        try OTABundleValidator.validateTeamCompatibility(currentTeam: currentTeam, candidateTeam: candidateTeam)
+        // Fail-closed TeamIdentifier verification preserving TCC grants
+        let currentTeam = readTeamIdentifierStatus(of: currentAppURL)
+        let candidateTeam = readTeamIdentifierStatus(of: candidateApp)
+        try OTABundleValidator.validateTeamCompatibility(current: currentTeam, candidate: candidateTeam)
 
         return candidateApp
     }
@@ -552,17 +691,21 @@ public final class OTAUpdateManager: ObservableObject {
         }
     }
 
+    /// Runs a helper subprocess and drains stderr BEFORE `waitUntilExit()` to eliminate pipe-buffer deadlocks.
     private nonisolated static func runProcess(_ path: String, arguments: [String]) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = arguments
         let stderrPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = stderrPipe
         try proc.run()
+        try? stderrPipe.fileHandleForWriting.close()
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        try? stderrPipe.fileHandleForReading.close()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw NSError(domain: "iSnip.OTA", code: Int(proc.terminationStatus), userInfo: [
                 NSLocalizedDescriptionKey: errText.isEmpty ? "\(path) failed (\(proc.terminationStatus))" : errText
@@ -570,26 +713,25 @@ public final class OTAUpdateManager: ObservableObject {
         }
     }
 
-    private nonisolated static func readTeamIdentifier(of appURL: URL) -> String? {
+    private nonisolated static func readTeamIdentifierStatus(of appURL: URL) -> OTATeamIdentifierStatus {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         proc.arguments = ["-dv", appURL.path]
         let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = errPipe
         do {
             try proc.run()
+            try? errPipe.fileHandleForWriting.close()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            try? errPipe.fileHandleForReading.close()
             proc.waitUntilExit()
-            let text = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            for line in text.split(separator: "\n") {
-                if line.hasPrefix("TeamIdentifier=") {
-                    return String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
+            let text = String(data: errData, encoding: .utf8) ?? ""
+            return OTABundleValidator.parseCodesignTeamOutput(text, exitStatus: proc.terminationStatus)
         } catch {
-            return nil
+            return .readFailed
         }
-        return nil
     }
 
     /// Offline end-to-end OTA verification against a temporary copy of the running `.app` bundle.
@@ -605,13 +747,21 @@ public final class OTAUpdateManager: ObservableObject {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         do {
-            try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: tempRoot,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             let zipURL = tempRoot.appendingPathComponent("iSnip-test.zip")
             try runProcess("/usr/bin/ditto", arguments: ["-c", "-k", "--sequesterRsrc", "--keepParent", currentApp.path, zipURL.path])
             let sha = try OTAChecksumParser.computeFileSHA256Hex(at: zipURL)
 
             let stageRoot = tempRoot.appendingPathComponent("stage", isDirectory: true)
-            try FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: stageRoot,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             let stagedApp = try verifyAndExtractArchive(
                 zipFileURL: zipURL,
                 expectedSHA256: sha,
@@ -620,7 +770,6 @@ public final class OTAUpdateManager: ObservableObject {
                 stageRoot: stageRoot
             )
 
-            // Verify atomic swap replaces a simulated installed bundle cleanly and cleans staging dir
             let simulatedTarget = tempRoot.appendingPathComponent("Installed-iSnip.app")
             try FileManager.default.createDirectory(at: simulatedTarget, withIntermediateDirectories: true)
             try Data("old".utf8).write(to: simulatedTarget.appendingPathComponent("stale-marker"))
@@ -697,7 +846,6 @@ private struct OTAUpdateCardView: View {
                 Spacer()
             }
 
-            // Release notes
             ScrollView {
                 Text(formattedNotes(release?.body))
                     .font(.system(size: 12.5))
@@ -716,10 +864,7 @@ private struct OTAUpdateCardView: View {
                     )
             )
 
-            // Status / progress area
             statusSection
-
-            // Action bar
             actionBar(for: release)
         }
         .padding(.horizontal, 20)

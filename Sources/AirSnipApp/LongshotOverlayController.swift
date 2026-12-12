@@ -78,7 +78,7 @@ public final class LongshotSessionController: ObservableObject {
     ) {
         self.screen = screen
         self.viewportTopDown = viewportTopDown
-        self.backingScale = Double(screen.backingScaleFactor)
+        self.backingScale = max(1.0, Double(screen.backingScaleFactor))
         self.initialFallbackCrop = initialCrop
         self.config = config
         self.scrollSpeed = config.longshotScrollSpeed
@@ -100,6 +100,13 @@ public final class LongshotSessionController: ObservableObject {
         stitchCanvas.seed(initialCrop)
         self.canvas = stitchCanvas
         self.thumbnailImage = stitchCanvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
+    }
+
+    deinit {
+        captureLoopTask?.cancel()
+        if let g = globalKeyMonitor { NSEvent.removeMonitor(g) }
+        if let l = localKeyMonitor { NSEvent.removeMonitor(l) }
+        if let s = globalScrollMonitor { NSEvent.removeMonitor(s) }
     }
 
     public func start() {
@@ -366,7 +373,8 @@ public final class LongshotSessionController: ObservableObject {
                 return true
             case kVK_ANSI_S where cmdOrCtrl:
                 let forceDlg = flags.contains(.shift) || flags.contains(.option)
-                if fromGlobalMonitor && flags.contains(.command) && registeredIDs.contains(forceDlg ? 108 : 107) { return false }
+                let expectedID: UInt32 = flags.contains(.option) ? 109 : (flags.contains(.shift) ? 108 : 107)
+                if fromGlobalMonitor && flags.contains(.command) && registeredIDs.contains(expectedID) { return false }
                 self.finishAndSave(forceDialog: forceDlg)
                 return true
             case kVK_ANSI_C where cmdOrCtrl:

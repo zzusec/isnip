@@ -124,6 +124,7 @@ public final class PinWindowController: NSObject {
     public private(set) var opacity: CGFloat = 1.0
     public private(set) var showBorder: Bool
     public private(set) var isClickThrough: Bool = false
+    public private(set) var isClosed: Bool = false
 
     private weak var manager: PinManager?
     private let contentView: PinCanvasView
@@ -174,6 +175,7 @@ public final class PinWindowController: NSObject {
     }
 
     public func teardownResources() {
+        isClosed = true
         contentView.teardownLiveText()
     }
 
@@ -195,7 +197,7 @@ public final class PinWindowController: NSObject {
 
     public func setShowBorder(_ on: Bool) {
         showBorder = on
-        contentView.refreshChrome()
+        contentView.refreshChromeOnly()
     }
 
     public func setClickThrough(_ on: Bool) {
@@ -208,8 +210,11 @@ public final class PinWindowController: NSObject {
         }
     }
 
-    public func adjustZoom(delta: CGFloat, anchorInWindow: NSPoint) {
-        let factor: CGFloat = delta > 0 ? 1.08 : 0.925
+    public func adjustZoom(delta: CGFloat, anchorInWindow: NSPoint, isPrecise: Bool = false) {
+        let clampedDelta = max(-24.0, min(24.0, delta))
+        let factor: CGFloat = isPrecise
+            ? exp(clampedDelta * 0.012)
+            : (clampedDelta > 0 ? 1.08 : 0.925)
         let newScale = max(0.2, min(4.0, zoomScale * factor))
         guard abs(newScale - zoomScale) > 0.001 else { return }
 
@@ -227,11 +232,13 @@ public final class PinWindowController: NSObject {
         window.setFrame(NSRect(origin: newOrigin, size: NSSize(width: newW, height: newH)), display: true)
         contentView.frame = NSRect(x: 0, y: 0, width: newW, height: newH)
         contentView.showBadgeTemporarily("\(Int((zoomScale * 100).rounded()))%")
-        contentView.refreshChrome()
+        contentView.refreshChromeOnly()
     }
 
-    public func adjustOpacity(delta: CGFloat) {
-        let step: CGFloat = delta > 0 ? 0.06 : -0.06
+    public func adjustOpacity(delta: CGFloat, isPrecise: Bool = false) {
+        let step: CGFloat = isPrecise
+            ? max(-0.08, min(0.08, delta * 0.004))
+            : (delta > 0 ? 0.06 : -0.06)
         opacity = max(0.15, min(1.0, opacity + step))
         window.alphaValue = opacity
         let pct = Int((opacity * 100).rounded())
@@ -289,7 +296,12 @@ public final class PinWindowController: NSObject {
             parentWindow: window
         ) != nil {
             let finalCfg = cfg
-            manager?.updateConfig? { $0 = finalCfg }
+            manager?.updateConfig? { current in
+                current.lastSaveFormat = finalCfg.lastSaveFormat
+                current.smartPngCompression = finalCfg.smartPngCompression
+                current.pngCompressionQuality = finalCfg.pngCompressionQuality
+                current.lastSaveDirectory = finalCfg.lastSaveDirectory
+            }
             if showToast {
                 ToastHUD.show(L10n.tr("已保存", "Saved"))
             }
@@ -480,14 +492,19 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
     }
 
     func reloadImage(_ cgImage: CGImage, logicalSize: NSSize) {
+        filePromiseDelegate = nil
+        layer?.contentsGravity = .resize
+        layer?.contents = cgImage
         trackingImageView.image = NSImage(cgImage: cgImage, size: logicalSize)
-        needsDisplay = true
         chromeView.needsDisplay = true
         scheduleLiveTextAnalysis(for: cgImage)
     }
 
     func refreshChrome() {
-        needsDisplay = true
+        chromeView.needsDisplay = true
+    }
+
+    func refreshChromeOnly() {
         chromeView.needsDisplay = true
     }
 
@@ -501,10 +518,12 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
         liveTextTask = nil
         badgeClearTask?.cancel()
         badgeClearTask = nil
+        filePromiseDelegate = nil
         liveTextOverlay?.analysis = nil
         liveTextOverlay?.removeFromSuperview()
         liveTextOverlay = nil
         trackingImageView.image = nil
+        layer?.contents = nil
     }
 
     private func scheduleLiveTextAnalysis(for cgImage: CGImage) {
@@ -555,9 +574,7 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let owner, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.interpolationQuality = .high
-        ctx.draw(owner.cgImage, in: bounds)
+        // Image pixels are presented directly via GPU-backed `layer.contents` (zero CPU resampling on zoom/border toggle).
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -644,14 +661,17 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
 
     override func scrollWheel(with event: NSEvent) {
         guard let owner else { return }
-        let delta = abs(event.scrollingDeltaY) > 0.01 ? event.scrollingDeltaY : event.deltaY
-        guard abs(delta) > 0.01 else { return }
+        // Ignore trackpad inertial momentum events so gentle gestures do not rocket to 400% or 20%.
+        guard event.momentumPhase == [] else { return }
+        let isPrecise = event.hasPreciseScrollingDeltas
+        let delta = isPrecise ? event.scrollingDeltaY : event.deltaY
+        guard abs(delta) > 0.05 else { return }
         let flags = event.modifierFlags
         if flags.contains(.control) || flags.contains(.command) {
-            owner.adjustOpacity(delta: delta)
+            owner.adjustOpacity(delta: delta, isPrecise: isPrecise)
         } else {
             let loc = convert(event.locationInWindow, from: nil)
-            owner.adjustZoom(delta: delta, anchorInWindow: loc)
+            owner.adjustZoom(delta: delta, anchorInWindow: loc, isPrecise: isPrecise)
         }
     }
 
