@@ -11,6 +11,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     public let hotkeyManager = GlobalHotkeyManager()
     public let pinManager = PinManager()
     public let ocrBubbleManager = OCRBubbleManager()
+    public let otaUpdater = OTAUpdateManager()
     public var settingsController: SettingsWindowController?
     private var settingsCloseObserver: NSObjectProtocol?
 
@@ -113,21 +114,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             object: nil
         )
 
-        // One-shot silent update check 3 seconds after launch (no polling timer, 0% idle CPU)
-        if config.autoCheckUpdate {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard let self else { return }
-                if case .success(let rel?) = await UpdateChecker.checkLatest(),
-                   self.config.skippedVersion != rel.version {
-                    ToastHUD.show(
-                        L10n.tr("发现新版本 v\(rel.version)", "New version v\(rel.version) available", in: self.config.language),
-                        symbol: "arrow.down.circle",
-                        duration: 3.0
-                    )
-                }
-            }
-        }
+        otaUpdater.startAutomaticChecks(appController: self)
     }
 
     @objc private func onExternalShowSettings(_ note: Notification) {
@@ -154,12 +141,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let oldHotkeys = config.hotkeys
         let oldLang = config.language
         let oldSelectionButton = config.translation.showSelectionButton
+        let oldAutoCheckUpdate = config.autoCheckUpdate
         mutate(&config)
         L10n.current = config.language
         try? config.save(to: configURL)
         if config.language != oldLang {
             ocrBubbleManager.appLanguage = config.language
+            otaUpdater.appLanguage = config.language
             selectionTranslation.refreshLanguage()
+        }
+        if config.autoCheckUpdate != oldAutoCheckUpdate {
+            otaUpdater.syncAutoCheckSchedule()
         }
         if config.hotkeys != oldHotkeys || config.language != oldLang {
             hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys, lang: config.language)
@@ -258,6 +250,14 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func populateStatusMenu(_ menu: NSMenu) {
         let l = config.language
+        if let rel = otaUpdater.availableRelease {
+            let updateNowTitle = L10n.tr("更新至 v\(rel.version)…", "Update to v\(rel.version)…", in: l)
+            let updateNowItem = NSMenuItem(title: updateNowTitle, action: #selector(menuPresentAvailableUpdate), keyEquivalent: "")
+            updateNowItem.image = menuIcon("arrow.down.circle.fill")
+            updateNowItem.target = self
+            menu.addItem(updateNowItem)
+            menu.addItem(.separator())
+        }
         let capTitle = L10n.tr("截图", "Capture Area", in: l)
         let capItem = NSMenuItem(title: capTitle, action: #selector(menuCapture), keyEquivalent: "")
         applyMenuShortcut(config.hotkeys.screenshot, to: capItem, baseTitle: capTitle)
@@ -340,6 +340,11 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let checkUpdateItem = NSMenuItem(title: L10n.tr("检查更新…", "Check for Updates…", in: l), action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        checkUpdateItem.image = menuIcon("arrow.triangle.2.circlepath")
+        checkUpdateItem.target = self
+        menu.addItem(checkUpdateItem)
+
         let quitItem = NSMenuItem(title: L10n.tr("退出", "Quit iSnip", in: l), action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.image = menuIcon("power")
         quitItem.target = self
@@ -370,6 +375,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     @objc private func menuRestoreClickThrough() { pinManager.restoreAllClickThrough() }
     @objc private func menuCloseAllPins() { pinManager.closeAll() }
     @objc private func menuSettings() { openSettings() }
+    @objc private func menuPresentAvailableUpdate() { otaUpdater.presentAvailableUpdate() }
+    @objc private func menuCheckForUpdates() { otaUpdater.checkManually() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
     private func makeMenuBarTemplateIcon() -> NSImage {
@@ -765,6 +772,10 @@ public enum AirSnipMain {
     public static func main() {
         if CommandLine.arguments.contains("--ocr-worker") {
             OCRWorkerProcess.runMainLoop()
+        }
+        if CommandLine.arguments.contains("--ota-self-test") {
+            let ok = OTAUpdateManager.runSelfTest()
+            exit(ok ? 0 : 1)
         }
         if CommandLine.arguments.contains("--window-capture-self-test") {
             let ok = MainActor.assumeIsolated { SmokeTestRunner.runWindowCaptureChecks() }

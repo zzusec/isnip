@@ -1035,16 +1035,38 @@ public enum LaunchAtLoginManager {
     }
 }
 
-public struct UpdateReleaseInfo: Sendable {
+public struct UpdateReleaseInfo: Equatable, Sendable {
     public let version: String
     public let htmlURL: URL
     public let downloadURL: URL?
+    public let zipURL: URL?
+    public let zipSHA256URL: URL?
     public let body: String
+
+    public init(
+        version: String,
+        htmlURL: URL,
+        downloadURL: URL?,
+        zipURL: URL? = nil,
+        zipSHA256URL: URL? = nil,
+        body: String
+    ) {
+        self.version = version
+        self.htmlURL = htmlURL
+        self.downloadURL = downloadURL
+        self.zipURL = zipURL
+        self.zipSHA256URL = zipSHA256URL
+        self.body = body
+    }
+
+    public var supportsInAppOTA: Bool {
+        zipURL != nil && zipSHA256URL != nil
+    }
 }
 
 public enum UpdateChecker {
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.12"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.19"
     }
 
     public static var releaseRepo: String {
@@ -1056,13 +1078,20 @@ public enum UpdateChecker {
             return .success(nil)
         }
         var req = URLRequest(url: apiURL)
-        req.timeoutInterval = 8
+        req.timeoutInterval = 10
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("iSnip/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             if let http = resp as? HTTPURLResponse, http.statusCode == 404 {
                 return .success(nil)
+            }
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw NSError(domain: "iSnip.OTA", code: http.statusCode, userInfo: [
+                    NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"
+                ])
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tag = json["tag_name"] as? String,
@@ -1075,7 +1104,7 @@ public enum UpdateChecker {
                 return .success(nil)
             }
             let notes = (json["body"] as? String) ?? ""
-            var dmgURL: URL?
+            var otaBundle = OTAUpdateAssetBundle(zipURL: nil, zipSHA256URL: nil, dmgURL: nil)
             if let assets = json["assets"] as? [[String: Any]] {
                 let parsed: [(name: String, url: String)] = assets.compactMap { asset in
                     guard let name = asset["name"] as? String,
@@ -1084,9 +1113,16 @@ public enum UpdateChecker {
                     }
                     return (name: name, url: dl)
                 }
-                dmgURL = ReleaseAssetSelector.selectDownloadURL(assets: parsed)
+                otaBundle = ReleaseAssetSelector.selectOTAAssets(assets: parsed)
             }
-            return .success(UpdateReleaseInfo(version: remoteVer, htmlURL: htmlURL, downloadURL: dmgURL, body: notes))
+            return .success(UpdateReleaseInfo(
+                version: remoteVer,
+                htmlURL: htmlURL,
+                downloadURL: otaBundle.dmgURL,
+                zipURL: otaBundle.zipURL,
+                zipSHA256URL: otaBundle.zipSHA256URL,
+                body: notes
+            ))
         } catch {
             return .failure(error)
         }
