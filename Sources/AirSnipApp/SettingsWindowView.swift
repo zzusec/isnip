@@ -89,7 +89,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
     func title(in lang: AppLanguage) -> String {
         switch self {
         case .general: return lang.isEnglish ? "General" : "通用"
-        case .captureAndPin: return lang.isEnglish ? "Capture" : "截图"
+        case .captureAndPin: return lang.isEnglish ? "Capture" : "截图与录屏"
         case .toolbar: return lang.isEnglish ? "Toolbar" : "工具栏"
         case .hotkeys: return lang.isEnglish ? "Shortcuts" : "快捷键"
         case .editor: return lang.isEnglish ? "Annotation" : "标注"
@@ -756,8 +756,8 @@ private struct GeneralSettingsPane: View {
             MagpieSettingRow(
                 title: L10n.tr("屏幕录制权限", "Screen Recording", in: lang),
                 subtitle: hasScreenCapture ? nil : L10n.tr(
-                    "截图、独立窗体捕获与页面长截图依赖此系统授权",
-                    "Required for area capture, window capture, and scrolling longshot",
+                    "截图、独立窗体捕获、页面长截图与屏幕录像依赖此系统授权",
+                    "Required for area capture, window capture, scrolling longshot, and screen recording",
                     in: lang
                 )
             ) {
@@ -1045,6 +1045,154 @@ private struct CaptureAndPinPane: View {
                     }
                 )
             }
+
+            MagpieRowDivider()
+            MagpieSectionGroupRow(
+                title: L10n.tr("屏幕录像", "Screen Recording", in: lang),
+                trailingText: app.config.hotkeys.recordCapture.displayString(in: lang)
+            )
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(
+                title: L10n.tr("录屏默认格式", "Recording Format", in: lang),
+                infoTip: L10n.tr(
+                    "MP4 (H.264) 通用性最佳；MOV (HEVC) 体积更小且独立窗口录制原生保留透明圆角；GIF 适合轻量动图",
+                    "MP4 (H.264) for universal playback; MOV (HEVC) for compact files & transparent rounded corners on isolated windows; GIF for looping clips",
+                    in: lang
+                )
+            ) {
+                MagpieSegmentedPicker(
+                    options: RecordingFormat.allCases.map { ($0, $0.displayName) },
+                    selection: Binding(
+                        get: { app.config.recording.format },
+                        set: { fmt in app.updateConfig { $0.recording.format = fmt } }
+                    )
+                )
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(title: L10n.tr("录屏帧率", "Frame Rate", in: lang)) {
+                MagpieSegmentedPicker(
+                    options: RecordingFrameRate.allCases.map { ($0, $0.title) },
+                    selection: Binding(
+                        get: { app.config.recording.frameRate },
+                        set: { fps in app.updateConfig { $0.recording.frameRate = fps } }
+                    )
+                )
+                .disabled(!app.config.recording.format.supportsAudio)
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(title: L10n.tr("录屏画质", "Video Quality", in: lang)) {
+                MagpieSegmentedPicker(
+                    options: RecordingQuality.allCases.map { ($0, $0.title(in: lang)) },
+                    selection: Binding(
+                        get: { app.config.recording.quality },
+                        set: { q in app.updateConfig { $0.recording.quality = q } }
+                    )
+                )
+                .disabled(!app.config.recording.format.supportsAudio)
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(
+                title: L10n.tr("录制系统声音", "Record System Audio", in: lang),
+                infoTip: L10n.tr(
+                    "通过 ScreenCaptureKit 免驱动原生捕获桌面音频（支持 MP4 / MOV）",
+                    "Driver-free desktop audio loopback via ScreenCaptureKit (MP4 / MOV)",
+                    in: lang
+                )
+            ) {
+                MagpieBooleanSwitch(
+                    isOn: Binding(
+                        get: { app.config.recording.captureSystemAudio },
+                        set: { v in app.updateConfig { $0.recording.captureSystemAudio = v } }
+                    )
+                )
+                .disabled(!app.config.recording.format.supportsAudio)
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(
+                title: L10n.tr("录制麦克风", "Record Microphone", in: lang),
+                infoTip: L10n.tr(
+                    "可与系统声音同时开启并自动软限幅混音为单条通用立体声轨（支持 MP4 / MOV）",
+                    "Can be combined with System Audio into a single universal stereo track (MP4 / MOV)",
+                    in: lang
+                )
+            ) {
+                MagpieBooleanSwitch(
+                    isOn: Binding(
+                        get: { app.config.recording.captureMicrophone },
+                        set: { v in app.updateConfig { $0.recording.captureMicrophone = v } }
+                    )
+                )
+                .disabled(!app.config.recording.format.supportsAudio)
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(title: L10n.tr("录屏显示鼠标光标", "Show Mouse Cursor", in: lang)) {
+                MagpieBooleanSwitch(
+                    isOn: Binding(
+                        get: { app.config.recording.showCursor },
+                        set: { v in app.updateConfig { $0.recording.showCursor = v } }
+                    )
+                )
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(
+                title: L10n.tr("高亮鼠标点击", "Highlight Mouse Clicks", in: lang),
+                infoTip: L10n.tr(
+                    "教程演示时在点击处呈现波纹反馈（左键珊瑚红、右键蔚蓝），无需开启辅助功能权限",
+                    "Shows subtle click ripples in recordings (coral for left-click, blue for right-click) without requiring Accessibility permission",
+                    in: lang
+                )
+            ) {
+                MagpieBooleanSwitch(
+                    isOn: Binding(
+                        get: { app.config.recording.highlightClicks },
+                        set: { v in app.updateConfig { $0.recording.highlightClicks = v } }
+                    )
+                )
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(title: L10n.tr("开录前倒计时", "Start Countdown", in: lang)) {
+                MagpieSegmentedPicker(
+                    options: RecordingCountdown.allCases.map { ($0, $0.title(in: lang)) },
+                    selection: Binding(
+                        get: { app.config.recording.countdown },
+                        set: { c in app.updateConfig { $0.recording.countdown = c } }
+                    )
+                )
+            }
+
+            MagpieRowDivider()
+
+            MagpieSettingRow(
+                title: L10n.tr("录屏完成后复制文件到剪贴板", "Copy Recording to Clipboard", in: lang),
+                infoTip: L10n.tr(
+                    "开启后录制完成可直接在聊天窗口或访达中按 ⌘V 粘贴视频/GIF 文件",
+                    "Allows pressing ⌘V right after recording to paste the MP4/GIF file into chat apps or Finder",
+                    in: lang
+                )
+            ) {
+                MagpieBooleanSwitch(
+                    isOn: Binding(
+                        get: { app.config.recording.copyFileToClipboard },
+                        set: { v in app.updateConfig { $0.recording.copyFileToClipboard = v } }
+                    )
+                )
+            }
         }
     }
 }
@@ -1239,6 +1387,10 @@ private struct HotkeysSettingsPane: View {
                     app.updateConfig { $0.hotkeys.longshotCapture = b }
                 }
                 MagpieRowDivider()
+                HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), slotID: "global.recordCapture", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot) { b in
+                    app.updateConfig { $0.hotkeys.recordCapture = b }
+                }
+                MagpieRowDivider()
                 HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot) { b in
                     app.updateConfig { $0.hotkeys.ocrCapture = b }
                 }
@@ -1272,6 +1424,10 @@ private struct HotkeysSettingsPane: View {
                 MagpieRowDivider()
                 HotkeyRow(title: L10n.tr("进入长截图", "Enter Longshot", in: lang), slotID: "ov.longshot", binding: app.config.hotkeys.longshot, recordingSlot: $recordingSlot) { b in
                     app.updateConfig { $0.hotkeys.longshot = b }
+                }
+                MagpieRowDivider()
+                HotkeyRow(title: L10n.tr("进入屏幕录像", "Record Selection", in: lang), slotID: "ov.record", binding: app.config.hotkeys.record, recordingSlot: $recordingSlot) { b in
+                    app.updateConfig { $0.hotkeys.record = b }
                 }
                 MagpieRowDivider()
                 HotkeyRow(title: L10n.tr("选区 OCR 识字", "Selection OCR", in: lang), slotID: "ov.ocr", binding: app.config.hotkeys.ocr, recordingSlot: $recordingSlot) { b in
@@ -2038,6 +2194,25 @@ private struct SettingsSearchResultsPane: View {
                     ))
                 })
             },
+            SearchEntry(id: "cap.record.fmt", keywords: "屏幕录像 录屏 视频 MP4 MOV HEVC GIF 帧率 30 60 画质 透明圆角 screen recording video format fps alpha") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录屏默认格式", "Recording Format", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+                    MagpieSegmentedPicker(
+                        options: RecordingFormat.allCases.map { ($0, $0.displayName) },
+                        selection: Binding(
+                            get: { app.config.recording.format },
+                            set: { fmt in app.updateConfig { $0.recording.format = fmt } }
+                        )
+                    )
+                })
+            },
+            SearchEntry(id: "cap.record.audio", keywords: "屏幕录像 录屏 系统声音 麦克风 音频 声音 光标 点击高亮 倒计时 system audio microphone cursor click highlight countdown") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录制系统声音", "Record System Audio", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.recording.captureSystemAudio },
+                        set: { v in app.updateConfig { $0.recording.captureSystemAudio = v } }
+                    ))
+                })
+            },
             SearchEntry(id: "tb.slots", keywords: "工具栏 toolbar 槽位 隐藏 显示 按钮 矩形 箭头 模糊 聚光灯 items") {
                 AnyView(MagpieSettingRow(title: L10n.tr("悬浮工具栏槽位", "Floating Toolbar Items", in: lang), subtitle: SettingsTab.toolbar.title(in: lang)) {
                     MagpieTextAction(L10n.tr("打开工具栏设置", "Open Toolbar", in: lang), prominent: true) { onSelectTab(.toolbar) }
@@ -2056,6 +2231,11 @@ private struct SettingsSearchResultsPane: View {
             SearchEntry(id: "hk.ls", keywords: "快捷键 shortcuts 热键 页面长截图 ^D ⌃D longshot hotkey") {
                 AnyView(HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ls", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot) { b in
                     app.updateConfig { $0.hotkeys.longshotCapture = b }
+                })
+            },
+            SearchEntry(id: "hk.rec", keywords: "快捷键 shortcuts 热键 屏幕录像 录屏 ^V ⌃V V record screen video hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.rec", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot) { b in
+                    app.updateConfig { $0.hotkeys.recordCapture = b }
                 })
             },
             SearchEntry(id: "hk.ocr", keywords: "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey") {

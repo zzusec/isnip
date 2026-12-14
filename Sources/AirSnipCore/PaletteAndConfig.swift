@@ -235,7 +235,7 @@ public enum ToolbarGroup: String, CaseIterable, Sendable {
         case .edit:
             return [.fill, .undo, .redo, .textRow]
         case .output:
-            return [.pin, .longshot, .ocr]
+            return [.pin, .longshot, .record, .ocr]
         case .file:
             return [.copy, .save]
         }
@@ -251,6 +251,7 @@ public enum ToolbarSlot: Equatable, Hashable, Sendable {
     case textRow
     case pin
     case longshot
+    case record
     case ocr
     case copy
     case save
@@ -281,6 +282,7 @@ public enum ToolbarSlot: Equatable, Hashable, Sendable {
         case .textRow: return "edit.text_row"
         case .pin: return "output.pin"
         case .longshot: return "output.longshot"
+        case .record: return "output.record"
         case .ocr: return "output.ocr"
         case .copy: return "file.copy"
         case .save: return "file.save"
@@ -303,6 +305,7 @@ public enum ToolbarSlot: Equatable, Hashable, Sendable {
         case .textRow: return lang.isEnglish ? "Font Bar" : "字体行"
         case .pin: return lang.isEnglish ? "Pin" : "贴图"
         case .longshot: return lang.isEnglish ? "Longshot" : "长截图"
+        case .record: return lang.isEnglish ? "Record" : "录像"
         case .ocr: return "OCR"
         case .copy: return lang.isEnglish ? "Copy" : "复制"
         case .save: return lang.isEnglish ? "Save" : "保存"
@@ -314,7 +317,7 @@ public enum ToolbarSlot: Equatable, Hashable, Sendable {
         case .tool: return .tools
         case .color: return .colors
         case .fill, .undo, .redo, .textRow: return .edit
-        case .pin, .longshot, .ocr: return .output
+        case .pin, .longshot, .record, .ocr: return .output
         case .copy, .save: return .file
         }
     }
@@ -531,6 +534,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public var screenshot: HotkeyBinding
     public var windowCapture: HotkeyBinding
     public var longshotCapture: HotkeyBinding
+    public var recordCapture: HotkeyBinding
     public var ocrCapture: HotkeyBinding
     public var translateSelection: HotkeyBinding
     public var translateCapture: HotkeyBinding
@@ -538,12 +542,14 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public var pinBorderToggle: HotkeyBinding
     public var recapture: HotkeyBinding
     public var longshot: HotkeyBinding
+    public var record: HotkeyBinding
     public var ocr: HotkeyBinding
 
     public init(
         screenshot: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_A, modifiers: [.control]),
         windowCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.control]),
         longshotCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.control]),
+        recordCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_V, modifiers: [.control]),
         ocrCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_F, modifiers: [.control]),
         translateSelection: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.option]),
         translateCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.option]),
@@ -551,11 +557,13 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         pinBorderToggle: HotkeyBinding = HotkeyBinding(keyCode: kVK_F3, modifiers: [.control]),
         recapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_F1, modifiers: [.shift]),
         longshot: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: []),
+        record: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_V, modifiers: []),
         ocr: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_T, modifiers: [])
     ) {
         self.screenshot = screenshot
         self.windowCapture = windowCapture
         self.longshotCapture = longshotCapture
+        self.recordCapture = recordCapture
         self.ocrCapture = ocrCapture
         self.translateSelection = translateSelection
         self.translateCapture = translateCapture
@@ -563,12 +571,13 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         self.pinBorderToggle = pinBorderToggle
         self.recapture = recapture
         self.longshot = longshot
+        self.record = record
         self.ocr = ocr
     }
 
     private enum CodingKeys: String, CodingKey {
-        case screenshot, windowCapture, longshotCapture, ocrCapture, translateSelection, translateCapture
-        case pin, pinBorderToggle, recapture, longshot, ocr
+        case screenshot, windowCapture, longshotCapture, recordCapture, ocrCapture, translateSelection, translateCapture
+        case pin, pinBorderToggle, recapture, longshot, record, ocr
     }
 
     public init(from decoder: Decoder) throws {
@@ -602,9 +611,21 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
             ?? ((existingGlobals + [decodedCapture ?? .unbound]).contains(defaults.translateSelection) ? .unbound : defaults.translateSelection)
         self.translateCapture = decodedCapture
             ?? ((existingGlobals + [self.translateSelection]).contains(defaults.translateCapture) ? .unbound : defaults.translateCapture)
+        if let decodedRC = try c.decodeIfPresent(HotkeyBinding.self, forKey: .recordCapture) {
+            self.recordCapture = decodedRC
+        } else {
+            let allExistingGlobals = existingGlobals + [self.translateSelection, self.translateCapture]
+            self.recordCapture = allExistingGlobals.contains(defaults.recordCapture) ? .unbound : defaults.recordCapture
+        }
         self.recapture = try c.decodeIfPresent(HotkeyBinding.self, forKey: .recapture) ?? defaults.recapture
         self.longshot = try c.decodeIfPresent(HotkeyBinding.self, forKey: .longshot) ?? defaults.longshot
         self.ocr = try c.decodeIfPresent(HotkeyBinding.self, forKey: .ocr) ?? defaults.ocr
+        if let decodedRec = try c.decodeIfPresent(HotkeyBinding.self, forKey: .record) {
+            self.record = decodedRec
+        } else {
+            let existingOverlay = [self.recapture, self.longshot, self.ocr]
+            self.record = existingOverlay.contains(defaults.record) ? .unbound : defaults.record
+        }
     }
 }
 
@@ -883,6 +904,132 @@ public struct OcrConfig: Codable, Equatable, Sendable {
     }
 }
 
+public enum RecordingFormat: String, Codable, CaseIterable, Sendable {
+    case mp4 = "mp4"
+    case mov = "mov"
+    case gif = "gif"
+
+    public var displayName: String {
+        switch self {
+        case .mp4: return "MP4"
+        case .mov: return "MOV"
+        case .gif: return "GIF"
+        }
+    }
+
+    public var detailedTitle: String {
+        switch self {
+        case .mp4: return "MP4 (H.264)"
+        case .mov: return "MOV (HEVC)"
+        case .gif: return "GIF"
+        }
+    }
+
+    public var supportsAudio: Bool {
+        switch self {
+        case .mp4, .mov: return true
+        case .gif: return false
+        }
+    }
+
+    public var fileExtension: String {
+        rawValue
+    }
+}
+
+public enum RecordingCountdown: Int, Codable, CaseIterable, Sendable {
+    case none = 0
+    case threeSeconds = 3
+
+    public func title(in lang: AppLanguage) -> String {
+        switch self {
+        case .none: return lang.isEnglish ? "Off" : "无"
+        case .threeSeconds: return lang.isEnglish ? "3s" : "3 秒"
+        }
+    }
+}
+
+public enum RecordingFrameRate: Int, Codable, CaseIterable, Sendable {
+    case fps30 = 30
+    case fps60 = 60
+
+    public var title: String {
+        "\(rawValue) FPS"
+    }
+
+    public var shortTitle: String {
+        "\(rawValue)"
+    }
+}
+
+public enum RecordingQuality: String, Codable, CaseIterable, Sendable {
+    case standard = "standard"
+    case high = "high"
+
+    public var title: String {
+        title(in: L10n.current)
+    }
+
+    public func title(in lang: AppLanguage) -> String {
+        switch self {
+        case .standard: return lang.isEnglish ? "Standard" : "标准"
+        case .high: return lang.isEnglish ? "High" : "高画质"
+        }
+    }
+}
+
+public struct RecordingConfig: Codable, Equatable, Sendable {
+    public var format: RecordingFormat
+    public var frameRate: RecordingFrameRate
+    public var quality: RecordingQuality
+    public var captureSystemAudio: Bool
+    public var captureMicrophone: Bool
+    public var showCursor: Bool
+    public var highlightClicks: Bool
+    public var countdown: RecordingCountdown
+    public var copyFileToClipboard: Bool
+
+    public init(
+        format: RecordingFormat = .mp4,
+        frameRate: RecordingFrameRate = .fps30,
+        quality: RecordingQuality = .high,
+        captureSystemAudio: Bool = false,
+        captureMicrophone: Bool = false,
+        showCursor: Bool = true,
+        highlightClicks: Bool = false,
+        countdown: RecordingCountdown = .none,
+        copyFileToClipboard: Bool = true
+    ) {
+        self.format = format
+        self.frameRate = frameRate
+        self.quality = quality
+        self.captureSystemAudio = captureSystemAudio
+        self.captureMicrophone = captureMicrophone
+        self.showCursor = showCursor
+        self.highlightClicks = highlightClicks
+        self.countdown = countdown
+        self.copyFileToClipboard = copyFileToClipboard
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case format, frameRate, quality, captureSystemAudio, captureMicrophone
+        case showCursor, highlightClicks, countdown, copyFileToClipboard
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.format = try c.decodeIfPresent(RecordingFormat.self, forKey: .format) ?? .mp4
+        self.frameRate = try c.decodeIfPresent(RecordingFrameRate.self, forKey: .frameRate) ?? .fps30
+        self.quality = try c.decodeIfPresent(RecordingQuality.self, forKey: .quality) ?? .high
+        self.captureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? false
+        self.captureMicrophone = try c.decodeIfPresent(Bool.self, forKey: .captureMicrophone) ?? false
+        self.showCursor = try c.decodeIfPresent(Bool.self, forKey: .showCursor) ?? true
+        self.highlightClicks = try c.decodeIfPresent(Bool.self, forKey: .highlightClicks) ?? false
+        self.countdown = try c.decodeIfPresent(RecordingCountdown.self, forKey: .countdown) ?? .none
+        self.copyFileToClipboard = try c.decodeIfPresent(Bool.self, forKey: .copyFileToClipboard) ?? true
+    }
+}
+
 public struct TranslationConfig: Codable, Equatable, Sendable {
     public var targetLanguage: String
     public var showSelectionButton: Bool
@@ -950,6 +1097,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
     public var skippedVersion: String?
     public var ocr: OcrConfig
     public var translation: TranslationConfig
+    public var recording: RecordingConfig
 
     public init(
         autoStart: Bool = false,
@@ -992,7 +1140,8 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         autoCheckUpdate: Bool = true,
         skippedVersion: String? = nil,
         ocr: OcrConfig = OcrConfig(),
-        translation: TranslationConfig = TranslationConfig()
+        translation: TranslationConfig = TranslationConfig(),
+        recording: RecordingConfig = RecordingConfig()
     ) {
         self.autoStart = autoStart
         self.language = language
@@ -1035,6 +1184,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         self.skippedVersion = skippedVersion
         self.ocr = ocr
         self.translation = translation
+        self.recording = recording
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1046,7 +1196,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         case toolbar, nameStyle, lastSaveFormat, lastSaveDirectory, askBeforeSave
         case smartPngCompression, pngCompressionQuality, compressClipboardPng
         case longshotMaxHeight, longshotAutoScroll, longshotScrollSpeed
-        case autoCheckUpdate, skippedVersion, ocr, translation
+        case autoCheckUpdate, skippedVersion, ocr, translation, recording
     }
 
     public init(from decoder: Decoder) throws {
@@ -1073,6 +1223,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
                     decodedHotkeys.windowCapture,
                     decodedHotkeys.longshotCapture,
                     decodedHotkeys.ocrCapture,
+                    decodedHotkeys.recordCapture,
                     decodedHotkeys.translateSelection,
                     decodedHotkeys.translateCapture,
                     decodedHotkeys.pin,
@@ -1094,9 +1245,17 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
                 decodedHotkeys.ocrCapture = newCtrlF
             }
         }
+        let decodedToolKeys = try c.decodeIfPresent(ToolKeysConfig.self, forKey: .toolKeys) ?? d.toolKeys
+        if let hkContainer = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .hotkeys),
+           !hkContainer.contains(DynamicStringKey("record")) {
+            let toolBindings = AnnotationTool.allOrdered.map { decodedToolKeys.binding(for: $0) }
+            if toolBindings.contains(decodedHotkeys.record) {
+                decodedHotkeys.record = .unbound
+            }
+        }
         self.hotkeys = decodedHotkeys
         self.hotkeyDefaultsMigratedV2 = true
-        self.toolKeys = try c.decodeIfPresent(ToolKeysConfig.self, forKey: .toolKeys) ?? d.toolKeys
+        self.toolKeys = decodedToolKeys
         self.pinPosition = try c.decodeIfPresent(PinPosition.self, forKey: .pinPosition) ?? d.pinPosition
         self.pinBorder = try c.decodeIfPresent(Bool.self, forKey: .pinBorder) ?? d.pinBorder
         self.pinMaxCount = try c.decodeIfPresent(Int.self, forKey: .pinMaxCount) ?? d.pinMaxCount
@@ -1149,6 +1308,15 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         self.skippedVersion = try c.decodeIfPresent(String.self, forKey: .skippedVersion)
         self.ocr = try c.decodeIfPresent(OcrConfig.self, forKey: .ocr) ?? d.ocr
         self.translation = try c.decodeIfPresent(TranslationConfig.self, forKey: .translation) ?? d.translation
+        self.recording = try c.decodeIfPresent(RecordingConfig.self, forKey: .recording) ?? d.recording
+    }
+
+    private struct DynamicStringKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(_ s: String) { self.stringValue = s }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
     }
 
     public static func defaultConfigFileURL() -> URL {
@@ -1221,6 +1389,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
             (L10n.tr("截图", "Capture Area", in: l), hotkeys.screenshot),
             (L10n.tr("窗体截图", "Capture Window", in: l), hotkeys.windowCapture),
             (L10n.tr("页面长截图", "Scrolling Capture", in: l), hotkeys.longshotCapture),
+            (L10n.tr("屏幕录像", "Record Screen", in: l), hotkeys.recordCapture),
             (L10n.tr("截图识字", "Capture & OCR", in: l), hotkeys.ocrCapture),
             (L10n.tr("划词翻译", "Translate Selection", in: l), hotkeys.translateSelection),
             (L10n.tr("截图翻译", "Capture & Translate", in: l), hotkeys.translateCapture),
@@ -1243,6 +1412,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         var overlayList: [(String, HotkeyBinding)] = [
             (L10n.tr("重新抓屏", "Recapture", in: l), hotkeys.recapture),
             (L10n.tr("长截图", "Longshot", in: l), hotkeys.longshot),
+            (L10n.tr("录像", "Record", in: l), hotkeys.record),
             ("OCR", hotkeys.ocr),
         ]
         for tool in AnnotationTool.allOrdered {

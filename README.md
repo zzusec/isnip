@@ -1,7 +1,7 @@
 <div align="center">
   <img src="Assets/icon.png" width="112" height="112" alt="iSnip Icon" />
   <h1>iSnip</h1>
-  <p><strong>Fast, lightweight native macOS screenshot, annotation, smart lossless compression, offline OCR &amp; translation utility</strong></p>
+  <p><strong>Fast, lightweight native macOS screenshot, screen recording, annotation, smart lossless compression, offline OCR &amp; translation utility</strong></p>
   <p>
     <a href="https://github.com/zzusec/isnip/releases/latest"><img src="https://img.shields.io/github/v/release/zzusec/isnip?label=Release&color=0A84FF" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111827" alt="macOS 14.0+" />
@@ -30,11 +30,14 @@
 - **Silent Direct Save (No Save-Dialog Interruption)**
   - Clicking Save (`↓`) or pressing `⌘S` saves straight to `~/Downloads` (or your custom folder) with automatic collision-safe numbering; press `⇧⌘S` or `⌥`+Click Save anytime for **Save As…**.
 - **Minimalist Floating Toolbar & 10 Vector Annotation Tools**
-  - Clean neutral floating bar with on-demand stroke width, font size, palette swatches, and continuous HSV color picker; all 24 toolbar slots can be individually shown or hidden.
+  - Clean neutral floating bar with on-demand stroke width, font size, palette swatches, and continuous HSV color picker; all 25 toolbar slots can be individually shown or hidden.
   - Includes **Rectangle (adjustable corner radius), Ellipse, Line, Cubic Bézier / Straight Arrow, Smooth Freehand Pen, 3-Pass Box Gaussian Blur, Native CJK/Latin Text, Auto-Increment Step Callout, Spotlight Dimming, and Multiply Highlighter**, all supporting post-draw drag/resize and 100-step undo/redo.
 - **Scrolling Capture / Long Screenshot (`⌃D` / `S`)**
   - Start directly via `⌃D` (drag a region or click a window) for **smooth automatic scrolling & stitching**, or press `S` inside an active capture.
   - Built-in non-inertial pixel scroll driver, feature-row peak matching (resilient to sparse whitespace and dynamic scrollbars, with center-column fallback for fixed-sidebar layouts), automatic sticky header/footer stripping, and **automatic bottom-of-page stop detection**; supports `Space` pause/resume, 3 scroll speeds, manual scroll-wheel top-up, and `⌘Z` segment undo.
+- **Native Screen Recording (`⌃V` / `V` · `MP4` / `MOV HEVC` / `GIF`)**
+  - Launch live click-through framing via **`⌃V`** or the menu bar (drag any region, click for **occlusion-free isolated window recording**, or record full screen), or press **`V`** inside any active screenshot/window selection to start recording immediately.
+  - Hardware-accelerated `30 / 60 FPS` **`MP4 (H.264)`**, **`MOV (HEVC, preserving transparent rounded window corners via Alpha on isolated windows)`**, and compact looping **`GIF`** output; features driver-free **System Audio + Microphone** real-time soft-limited stereo mixing, **mouse-click ripple highlights**, cursor visibility toggle, optional 3s countdown, pause/resume timeline normalization, menu bar timer sync, automatic HUD exclusion, and instant file-to-clipboard copy for `⌘V` pasting.
 - **Pin to Screen (`F3` / `⌃F3`)**
   - Float any capture or clipboard image always-on-top for side-by-side reference; supports cursor-centered scroll zoom, `⌘`/`⌃` + scroll opacity control, subtle border toggle, click-through mode, and pressing `Space` to annotate in place.
 - **100% Offline On-Device Vision OCR & QR Code Detection (`⌃F` / `T`)**
@@ -78,12 +81,13 @@ sh scripts/install-local.sh --no-pull
 | **Global** | `⌃A` | Capture Area (press `Space` before dragging to switch to Window Capture) |
 | **Global** | `⌃S` | Capture Window (`Tab` cycles stacked windows) |
 | **Global** | `⌃D` | Scrolling Capture (select region or window to auto-scroll & stitch) |
+| **Global** | `⌃V` | Record Screen (press again while recording to stop & save) |
 | **Global** | `⌃F` | Capture & OCR |
 | **Global** | `⌥D` / `⌥S` | Translate Selection / Capture & Translate (macOS 15+) |
 | **Global** | `F3` / `⌃F3` | Pin from Clipboard / Toggle All Pin Borders |
 | **Selection & Output** | `Enter` / Double-Click | Copy capture to clipboard and finish |
 | **Selection & Output** | `⌘S` / `⇧⌘S` | Silent save to default folder / Save As… |
-| **Selection & Output** | `S` / `T` | Start Scrolling Capture (`Space` pause/resume, `Enter` save & copy) / OCR selection |
+| **Selection & Output** | `S` / `V` / `T` | Start Scrolling Capture / Record Selection or Window / OCR selection |
 | **Color Picker** | `C` / `⇧C` | Copy pixel `#HEX` / `RGB` value under cursor |
 | **Nudge & Recapture** | `⌥ + Arrow Keys` (`⇧` for 5 px) | Pixel-nudge selection size; `⇧F1` recaptures screen |
 | **Annotations** | `1` – `0` | Switch among the 10 vector annotation tools |
@@ -128,7 +132,7 @@ sh scripts/install-local.sh --no-pull
 
 - **Zero Telemetry**: Screen capture, vector annotation, PNG/WebP compression, and Vision OCR / QR recognition run **100% offline on your Mac** (network access is only used when checking GitHub Releases for updates).
 - **System Translation**: Powered by macOS's native `Translation` framework; language pack downloads are managed by macOS. Floating selection button is off by default and only reads accessible selection text when enabled.
-- **Acknowledgements**: Inspired by [Easydict](https://github.com/tisfeng/Easydict)'s Accessibility text selection, Vision OCR, and Apple Translation integration, implemented directly on Apple system frameworks without external dependencies.
+- **Acknowledgements**: Inspired by [Easydict](https://github.com/tisfeng/Easydict) (Accessibility selection, Vision OCR & Apple Translation) and [QuickRecorder](https://github.com/lihaoyun6/QuickRecorder) / [Azayaka](https://github.com/Mnpn/Azayaka) (`ScreenCaptureKit` isolated window & `HEVC with Alpha` recording concepts), implemented cleanly from scratch directly on Apple system frameworks with zero external dependencies.
 - **License**: Source code is licensed under [GPL-3.0-only](LICENSE); bundled helper binaries follow their respective open-source licenses (`pngquant` GPL-3.0, `oxipng` MIT).
 
 ---

@@ -12,7 +12,7 @@ private final class OverlayPanel: NSPanel {
 }
 
 @MainActor
-private enum DirectionalResizeCursor {
+enum DirectionalResizeCursor {
     private static var cache: [Int: NSCursor] = [:]
 
     static func cursor(for handle: ResizeHandle) -> NSCursor {
@@ -128,6 +128,7 @@ public final class CaptureSessionCoordinator {
     public var onCompletePin: ((CGImage, Double, CGPoint?) -> Void)?
     public var onStartOCR: ((CGImage, NSPoint?) -> Void)?
     public var onStartLongshot: ((NSScreen, ASRect, PixelBufferRGBA, Bool) -> Void)?
+    public var onStartRecording: ((NSScreen, ASRect, UInt32?) -> Void)?
     public var onConfigMutated: ((AirSnipConfig) -> Void)?
     public var onSessionEnded: (() -> Void)?
 
@@ -482,6 +483,16 @@ public final class CaptureSessionCoordinator {
         onSessionEnded?()
     }
 
+    func finishIntoRecording(
+        screen: NSScreen,
+        viewportTopDown: ASRect,
+        windowID: UInt32? = nil
+    ) {
+        closeAllWindows()
+        onStartRecording?(screen, viewportTopDown, windowID)
+        onSessionEnded?()
+    }
+
     public func cancelSession() {
         if case .inlinePinEdit(let pin) = mode {
             closeAllWindows()
@@ -589,6 +600,7 @@ final class OverlayCanvasView: NSView {
         let pixelScale: Double
         let nativeBackingScale: Double
         let ownerName: String
+        var windowID: UInt32 = 0
         var isWindowCapture: Bool = true
     }
 
@@ -1514,6 +1526,7 @@ final class OverlayCanvasView: NSView {
         case ocr
         case cancel
         case longshot
+        case record
         case save
         case copy
         case highlight
@@ -1682,6 +1695,21 @@ final class OverlayCanvasView: NSView {
                 enabled: true,
                 tooltip: L10n.tr("长截图\(lsKey)", "Longshot\(lsKey)", in: lang),
                 action: { [weak self] in self?.triggerLongshot() }
+            ))
+        }
+
+        let canRecordCurrentSelection = !selectionLocked
+            || (isolatedWindowCapture?.isWindowCapture == true && (isolatedWindowCapture?.windowID ?? 0) != 0)
+        if vis.isVisible(.record), canRecordCurrentSelection {
+            let recKey = cfg.hotkeys.record.isUnbound ? "" : " · \(cfg.hotkeys.record.displayString(in: lang))"
+            items.append(BarButtonSpec(
+                id: "output.record",
+                zone: 2,
+                glyph: .record,
+                selected: false,
+                enabled: true,
+                tooltip: L10n.tr("录像\(recKey)", "Record\(recKey)", in: lang),
+                action: { [weak self] in self?.triggerRecording() }
             ))
         }
 
@@ -2119,6 +2147,16 @@ final class OverlayCanvasView: NSView {
             ctx.addLine(to: CGPoint(x: cx, y: cy + 8.0 * uis))
             ctx.addLine(to: CGPoint(x: cx + 2.7 * uis, y: cy + 6.0 * uis))
             ctx.strokePath()
+
+        case .record:
+            let outerR = 6.1 * uis
+            let outerBox = pixelSnapRect(
+                CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2),
+                lineWidth: lw
+            )
+            ctx.strokeEllipse(in: outerBox)
+            let dotR = 2.55 * uis
+            ctx.fillEllipse(in: CGRect(x: cx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2))
 
         case .save:
             // Shallow pixel-snapped tray [ _ ]
@@ -3621,6 +3659,12 @@ final class OverlayCanvasView: NSView {
                     triggerLongshot()
                     return
                 }
+                let canRecordSel = !selectionLocked
+                    || (isolatedWindowCapture?.isWindowCapture == true && (isolatedWindowCapture?.windowID ?? 0) != 0)
+                if !cfg.hotkeys.record.isUnbound && candidateBinding == cfg.hotkeys.record && canRecordSel {
+                    triggerRecording()
+                    return
+                }
                 if !cfg.hotkeys.ocr.isUnbound && candidateBinding == cfg.hotkeys.ocr {
                     triggerOCR()
                     return
@@ -4166,7 +4210,8 @@ final class OverlayCanvasView: NSView {
                 rawBuffer: rawBuf,
                 pixelScale: effectiveScale,
                 nativeBackingScale: max(1.0, fallbackScale),
-                ownerName: candidate.ownerName
+                ownerName: candidate.ownerName,
+                windowID: candidate.windowID
             )
             self.selection = displayRect
             self.selectionLocked = true
@@ -4278,6 +4323,21 @@ final class OverlayCanvasView: NSView {
         )
     }
 
+    private func triggerRecording() {
+        guard let sel = selection, sel.width >= 16 && sel.height >= 16 else {
+            ToastHUD.show(L10n.tr("选区过小", "Selection too small"))
+            return
+        }
+        let winID: UInt32? = (isolatedWindowCapture?.isWindowCapture == true && (isolatedWindowCapture?.windowID ?? 0) != 0)
+            ? isolatedWindowCapture?.windowID
+            : nil
+        coordinator?.finishIntoRecording(
+            screen: snapshot.screen,
+            viewportTopDown: sel,
+            windowID: winID
+        )
+    }
+
     private func attemptCancel() {
         if !document.isEmpty && (coordinator?.config.confirmCancel == true) {
             let now = ProcessInfo.processInfo.systemUptime
@@ -4382,7 +4442,7 @@ final class OverlayCanvasView: NSView {
     }
 }
 
-private extension ASRect {
+extension ASRect {
     func clampedToBounds(width: Double, height: Double) -> ASRect {
         let x0 = max(0, min(width, minX))
         let y0 = max(0, min(height, minY))

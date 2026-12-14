@@ -1,6 +1,9 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import CoreImage
+import CoreMedia
+import CoreVideo
 import ImageIO
 import SwiftUI
 import Translation
@@ -538,9 +541,404 @@ public enum SmokeTestRunner {
         return true
     }
 
+    private static func makeSyntheticBGRAFrame(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8, a: UInt8 = 255) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        guard CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pb
+        ) == kCVReturnSuccess, let pb else {
+            return nil
+        }
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else {
+            return nil
+        }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bpr)
+            for x in 0..<width {
+                let o = x * 4
+                let cornerTransparent = (a < 255) && ((x < 8 && y < 8) || (x >= width - 8 && y >= height - 8))
+                let effA: UInt8 = cornerTransparent ? 0 : a
+                row[o] = cornerTransparent ? 0 : b
+                row[o + 1] = cornerTransparent ? 0 : g
+                row[o + 2] = cornerTransparent ? 0 : r
+                row[o + 3] = effA
+            }
+        }
+        return pb
+    }
+
+    static func runHeadlessRecordingPipelineChecks(in tempDir: URL) -> Bool {
+        func runAsync<T>(_ block: @escaping () async throws -> T) -> Result<T, Error> {
+            var outcome: Result<T, Error>?
+            Task {
+                do {
+                    outcome = .success(try await block())
+                } catch {
+                    outcome = .failure(error)
+                }
+            }
+            let deadline = Date().addingTimeInterval(20)
+            while outcome == nil && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.015))
+            }
+            return outcome ?? .failure(ScreenRecordingError.writerInitializationFailed("Timed out"))
+        }
+
+        // 1. MP4 H.264 + Mixed System/Mic Stereo Audio + Pause/Resume PTS Normalization
+        let mp4Temp = tempDir.appendingPathComponent("smoke-rec.mp4")
+        let resMP4 = runAsync { () -> (outcome: ScreenRecordingOutcome, videoTracks: Int, audioTracks: Int, assetDur: Double) in
+            let pipeline = try RecordingAssetWriterPipeline(
+                tempVideoURL: mp4Temp,
+                outputFormat: .mp4,
+                pixelWidth: 321, // odd -> auto-clamped to 320
+                pixelHeight: 181, // odd -> auto-clamped to 180
+                fps: 30,
+                quality: .high,
+                backingScale: 2.0,
+                audioMode: .mixedSystemAndMicrophone
+            )
+            guard let f0 = makeSyntheticBGRAFrame(width: 320, height: 180, r: 22, g: 120, b: 240),
+                  let f1 = makeSyntheticBGRAFrame(width: 320, height: 180, r: 240, g: 90, b: 40) else {
+                throw ScreenRecordingError.noFramesCaptured
+            }
+            let baseSec: Double = 100.0
+            for i in 0..<6 {
+                let pts = CMTime(seconds: baseSec + Double(i) * 0.05, preferredTimescale: 60000)
+                pipeline.appendVideoFrame(pixelBuffer: f0, hostPTS: pts)
+                let sysTone = [Float](repeating: 0.3, count: 2400 * 2)
+                let micTone = [Float](repeating: 0.25, count: 2400 * 2)
+                pipeline.appendRawInterleavedAudioForTesting(systemStereo: sysTone, micStereo: micTone, hostPTS: pts)
+            }
+            // Pause for 4.0 full seconds -> must NOT create a 4-second gap in output duration!
+            pipeline.setPaused(true, atHostPTS: CMTime(seconds: baseSec + 0.30, preferredTimescale: 60000))
+            pipeline.appendVideoFrame(pixelBuffer: f1, hostPTS: CMTime(seconds: baseSec + 2.00, preferredTimescale: 60000))
+            pipeline.setPaused(false, atHostPTS: CMTime(seconds: baseSec + 4.30, preferredTimescale: 60000))
+
+            for i in 0..<6 {
+                let pts = CMTime(seconds: baseSec + 4.35 + Double(i) * 0.05, preferredTimescale: 60000)
+                pipeline.appendVideoFrame(pixelBuffer: f1, hostPTS: pts)
+                let micTone = [Float](repeating: 0.2, count: 2400 * 2)
+                pipeline.appendRawInterleavedAudioForTesting(systemStereo: nil, micStereo: micTone, hostPTS: pts)
+            }
+
+            let out = try await pipeline.finalize(stopHostPTS: CMTime(seconds: baseSec + 4.65, preferredTimescale: 60000))
+            let asset = AVURLAsset(url: out.temporaryFileURL)
+            let vTracks = try await asset.loadTracks(withMediaType: .video)
+            let aTracks = try await asset.loadTracks(withMediaType: .audio)
+            let dur = CMTimeGetSeconds(try await asset.load(.duration))
+            return (out, vTracks.count, aTracks.count, dur)
+        }
+
+        guard case .success(let mp4Info) = resMP4,
+              mp4Info.outcome.pixelWidth == 320,
+              mp4Info.outcome.pixelHeight == 180,
+              mp4Info.videoTracks == 1,
+              mp4Info.audioTracks == 1,
+              mp4Info.assetDur >= 0.45 && mp4Info.assetDur <= 1.2 else {
+            fputs("FAIL: MP4 recording pipeline / mixed audio / pause normalization failed: \(resMP4)\n", stderr)
+            return false
+        }
+
+        var cfg = AirSnipConfig()
+        cfg.lastSaveDirectory = tempDir.path
+        cfg.askBeforeSave = false
+        cfg.recording.copyFileToClipboard = true
+        let cfgURL = tempDir.appendingPathComponent("rec-save-cfg.json")
+        guard let savedMP4 = MainActor.assumeIsolated({
+            OutputService.saveRecording(outcome: mp4Info.outcome, config: &cfg, forceDialog: false, configSaveURL: cfgURL)
+        }), FileManager.default.fileExists(atPath: savedMP4.path),
+              !FileManager.default.fileExists(atPath: mp4Info.outcome.temporaryFileURL.path) else {
+            fputs("FAIL: OutputService.saveRecording failed to move finalized MP4\n", stderr)
+            return false
+        }
+
+        // 2. MOV (HEVC with Alpha transparent corners) pipeline check
+        let movTemp = tempDir.appendingPathComponent("smoke-hevc-alpha.mov")
+        let resMOV = runAsync { () -> (outcome: ScreenRecordingOutcome, videoTracks: Int) in
+            let pipeline = try RecordingAssetWriterPipeline(
+                tempVideoURL: movTemp,
+                outputFormat: .mov,
+                pixelWidth: 240,
+                pixelHeight: 160,
+                fps: 30,
+                quality: .high,
+                backingScale: 2.0,
+                audioMode: .none,
+                preserveAlpha: true
+            )
+            for i in 0..<5 {
+                guard let pb = makeSyntheticBGRAFrame(width: 240, height: 160, r: 30, g: 136, b: 229, a: 254) else { continue }
+                pipeline.appendVideoFrame(
+                    pixelBuffer: pb,
+                    hostPTS: CMTime(seconds: 20.0 + Double(i) * 0.05, preferredTimescale: 60000)
+                )
+            }
+            let out = try await pipeline.finalize(stopHostPTS: CMTime(seconds: 20.30, preferredTimescale: 60000))
+            let asset = AVURLAsset(url: out.temporaryFileURL)
+            let vTracks = try await asset.loadTracks(withMediaType: .video)
+            return (out, vTracks.count)
+        }
+        guard case .success(let movInfo) = resMOV,
+              movInfo.outcome.format == .mov,
+              movInfo.videoTracks == 1 else {
+            fputs("FAIL: HEVC MOV recording pipeline failed: \(resMOV)\n", stderr)
+            return false
+        }
+        try? FileManager.default.removeItem(at: movInfo.outcome.temporaryFileURL)
+
+        // 3. Animated GIF pipeline check
+        let gifTempMP4 = tempDir.appendingPathComponent("smoke-gif-src.mp4")
+        let resGIF = runAsync { () -> (outcome: ScreenRecordingOutcome, frameCount: Int) in
+            let pipeline = try RecordingAssetWriterPipeline(
+                tempVideoURL: gifTempMP4,
+                outputFormat: .gif,
+                pixelWidth: 280,
+                pixelHeight: 160,
+                fps: 15,
+                quality: .standard,
+                backingScale: 2.0,
+                audioMode: .none
+            )
+            for i in 0..<8 {
+                guard let pb = makeSyntheticBGRAFrame(
+                    width: 280,
+                    height: 160,
+                    r: UInt8((40 + i * 25) & 0xFF),
+                    g: UInt8((180 - i * 15) & 0xFF),
+                    b: 120
+                ) else { continue }
+                pipeline.appendVideoFrame(
+                    pixelBuffer: pb,
+                    hostPTS: CMTime(seconds: 10.0 + Double(i) * 0.08, preferredTimescale: 60000)
+                )
+            }
+            let out = try await pipeline.finalize(stopHostPTS: CMTime(seconds: 10.70, preferredTimescale: 60000))
+            let count: Int
+            if let src = CGImageSourceCreateWithURL(out.temporaryFileURL as CFURL, nil) {
+                count = CGImageSourceGetCount(src)
+            } else {
+                count = 0
+            }
+            return (out, count)
+        }
+
+        guard case .success(let gifInfo) = resGIF,
+              gifInfo.outcome.format == .gif,
+              gifInfo.frameCount >= 4 else {
+            fputs("FAIL: Animated GIF recording pipeline failed: \(resGIF)\n", stderr)
+            return false
+        }
+        try? FileManager.default.removeItem(at: gifInfo.outcome.temporaryFileURL)
+        return true
+    }
+
+    @MainActor
+    public static func runScreenRecordingChecks() -> Bool {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.main else {
+            fputs("FAIL: Live screen recording self-test requires screen recording permission\n", stderr)
+            return false
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-live-rec-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetWinRect = NSRect(
+            x: screen.visibleFrame.minX + 120,
+            y: screen.visibleFrame.minY + 120,
+            width: 320,
+            height: 200
+        )
+        let targetWin = NSWindow(
+            contentRect: targetWinRect,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        targetWin.isReleasedWhenClosed = false
+        targetWin.title = "iSnip Live Screen Recording Target"
+        targetWin.backgroundColor = NSColor(srgbRed: 0.10, green: 0.48, blue: 0.92, alpha: 1.0)
+        targetWin.orderFrontRegardless()
+        defer { targetWin.close() }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        let sFrame = screen.frame
+        let regionTopDown = ASRect(
+            x: Double(targetWin.frame.minX - sFrame.minX),
+            y: Double(sFrame.maxY - targetWin.frame.maxY),
+            width: Double(targetWin.frame.width),
+            height: Double(targetWin.frame.height)
+        )
+
+        func waitUntil(_ timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !predicate() && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return predicate()
+        }
+
+        let targetWindowID = UInt32(targetWin.windowNumber)
+
+        for (fmt, useIsolatedWindow) in [(RecordingFormat.mp4, false), (RecordingFormat.mov, true), (RecordingFormat.gif, false)] {
+            var cfg = AirSnipConfig()
+            cfg.lastSaveDirectory = tempDir.path
+            cfg.askBeforeSave = false
+            cfg.recording.format = fmt
+            cfg.recording.frameRate = .fps30
+            cfg.recording.captureSystemAudio = fmt.supportsAudio
+            cfg.recording.captureMicrophone = false
+            cfg.recording.highlightClicks = (fmt == .mp4)
+            cfg.recording.copyFileToClipboard = true
+
+            let existingWins = Set(app.windows.map(\.windowNumber))
+            let session = ScreenRecordingSessionController(config: cfg)
+            var savedFileURL: URL?
+            var completed = false
+
+            session.onFinishRecording = { outcome, _ in
+                var localCfg = cfg
+                savedFileURL = OutputService.saveRecording(
+                    outcome: outcome,
+                    config: &localCfg,
+                    forceDialog: false,
+                    configSaveURL: tempDir.appendingPathComponent("cfg.json")
+                )
+                completed = true
+            }
+            session.onCancel = {
+                completed = true
+            }
+
+            session.startImmediateRecording(
+                screen: screen,
+                regionTopDown: regionTopDown,
+                windowID: useIsolatedWindow ? targetWindowID : nil
+            )
+            guard waitUntil(8.0, { session.phase == .recording }) else {
+                fputs("FAIL: Live recording (\(fmt.rawValue)) did not enter .recording phase\n", stderr)
+                session.cancel()
+                return false
+            }
+
+            let liveOverlayWins = app.windows.filter { !existingWins.contains($0.windowNumber) && $0.isVisible }
+            guard !liveOverlayWins.isEmpty else {
+                fputs("FAIL: Live recording (\(fmt.rawValue)) missing visible HUD/border windows\n", stderr)
+                session.cancel()
+                return false
+            }
+
+            // Animate target window color while recording, exercise Pause -> Resume, then finish!
+            RunLoop.current.run(until: Date().addingTimeInterval(0.28))
+            targetWin.backgroundColor = NSColor(srgbRed: 0.16, green: 0.72, blue: 0.42, alpha: 1.0)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.22))
+
+            session.togglePause()
+            guard session.phase == .paused else {
+                fputs("FAIL: Live recording (\(fmt.rawValue)) failed to pause\n", stderr)
+                session.cancel()
+                return false
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.20))
+
+            session.togglePause()
+            guard session.phase == .recording else {
+                fputs("FAIL: Live recording (\(fmt.rawValue)) failed to resume\n", stderr)
+                session.cancel()
+                return false
+            }
+            targetWin.backgroundColor = NSColor(srgbRed: 0.92, green: 0.42, blue: 0.18, alpha: 1.0)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.28))
+
+            session.finishAndSave(forceDialog: false)
+            guard waitUntil(15.0, { completed }) else {
+                fputs("FAIL: Live recording (\(fmt.rawValue)) timed out on finishAndSave\n", stderr)
+                return false
+            }
+
+            guard liveOverlayWins.allSatisfy({ !$0.isVisible && $0.ignoresMouseEvents }) else {
+                fputs("FAIL: Finished recording (\(fmt.rawValue)) left visible/input-blocking windows\n", stderr)
+                return false
+            }
+
+            guard let fileURL = savedFileURL,
+                  FileManager.default.fileExists(atPath: fileURL.path),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                  let byteSize = attrs[.size] as? Int,
+                  byteSize > 512 else {
+                fputs("FAIL: Live recording (\(fmt.rawValue)) produced missing or empty file\n", stderr)
+                return false
+            }
+
+            if fmt == .gif {
+                guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+                      CGImageSourceGetCount(src) >= 2 else {
+                    fputs("FAIL: Live GIF recording did not contain multiple animated frames\n", stderr)
+                    return false
+                }
+            } else {
+                var tracksOK = false
+                Task {
+                    let asset = AVURLAsset(url: fileURL)
+                    let v = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+                    let dur = (try? await asset.load(.duration)).map(CMTimeGetSeconds) ?? 0
+                    tracksOK = (v.count == 1 && dur >= 0.3)
+                }
+                guard waitUntil(5.0, { tracksOK }) else {
+                    fputs("FAIL: Live MP4 recording missing valid video track or duration\n", stderr)
+                    return false
+                }
+            }
+            print("[recording] PASS: 实机 \(fmt.displayName) 屏幕录像（开始 → 动画画面采集 → 暂停 → 继续 → 保存与剪贴板写入 → 覆盖层零残留）: \(fileURL.lastPathComponent) (\(byteSize) B)")
+        }
+
+        // Verify interactive pre-record selection mode opens & cancels cleanly with zero residual windows
+        let beforeInteractive = Set(app.windows.map(\.windowNumber))
+        let interactive = ScreenRecordingSessionController(config: AirSnipConfig())
+        var interactiveCancelled = false
+        interactive.onCancel = { interactiveCancelled = true }
+        interactive.startInteractiveSelection()
+        guard interactive.phase == .selecting else {
+            fputs("FAIL: Interactive recording selection failed to start\n", stderr)
+            return false
+        }
+        interactive.selectFullScreen()
+        guard interactive.isFullScreenSelection, interactive.outputPixelWidth >= 640 else {
+            fputs("FAIL: Full-screen selection dimension check failed\n", stderr)
+            interactive.cancel()
+            return false
+        }
+        let selWins = app.windows.filter { !beforeInteractive.contains($0.windowNumber) && $0.isVisible }
+        guard !selWins.isEmpty else {
+            interactive.cancel()
+            return false
+        }
+        interactive.cancel()
+        guard interactiveCancelled, interactive.phase == .stopped,
+              selWins.allSatisfy({ !$0.isVisible && $0.ignoresMouseEvents }) else {
+            fputs("FAIL: Cancelling interactive recording selection leaked windows\n", stderr)
+            return false
+        }
+        print("[recording] PASS: 交互式录屏选区、全屏切换与 Esc 取消零残留")
+        return true
+    }
+
     public static func run() -> Bool {
         do {
-            print("[smoke] 1/7 验证配置往返、无损压缩默认开启与 24 项工具栏可见性...")
+            print("[smoke] 1/8 验证配置往返、无损压缩默认开启与 25 项工具栏可见性...")
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -571,7 +969,7 @@ public enum SmokeTestRunner {
                 return false
             }
 
-            print("[smoke] 2/7 验证 10 大矢量标注烘焙与三次盒式高斯模糊...")
+            print("[smoke] 2/8 验证 10 大矢量标注烘焙与三次盒式高斯模糊...")
             let baseW = 560
             let baseH = 360
             var rawBytes = [UInt8](repeating: 255, count: baseW * baseH * 4)
@@ -620,7 +1018,7 @@ public enum SmokeTestRunner {
                 return false
             }
 
-            print("[smoke] 3/7 验证 PNG / JPEG / 纯 Swift 无损 WebP 编码、144 DPI Retina 1:1 物理比例与逐像素无损校验...")
+            print("[smoke] 3/8 验证 PNG / JPEG / 纯 Swift 无损 WebP 编码、144 DPI Retina 1:1 物理比例与逐像素无损校验...")
             let pngData = try ImageEncoder.encode(baked, format: .png, scale: 2.0)
             let jpgData = try ImageEncoder.encode(baked, format: .jpeg, scale: 2.0)
             let webpData = try ImageEncoder.encode(baked, format: .webp, scale: 2.0)
@@ -651,7 +1049,7 @@ public enum SmokeTestRunner {
                 return false
             }
 
-            print("[smoke] 4/7 验证内置 pngquant + oxipng 智能无损 PNG 压缩管线（保留 144 DPI）...")
+            print("[smoke] 4/8 验证内置 pngquant + oxipng 智能无损 PNG 压缩管线（保留 144 DPI）...")
             let compRes = try ImageEncoder.encodePNGWithReport(
                 baked,
                 scale: 2.0,
@@ -673,7 +1071,7 @@ public enum SmokeTestRunner {
             }
             print("[smoke]   ↳ PNG 智能压缩实测：\(compRes.originalBytes) B → \(compRes.compressedBytes) B (-\(compRes.savedRatioPercent)%)")
 
-            print("[smoke] 5/7 验证长截图固定页眉页脚检测与滚动拼接引擎...")
+            print("[smoke] 5/8 验证长截图固定页眉页脚检测与滚动拼接引擎...")
             let w = 80
             let pageRows = 160
             var page = [UInt8](repeating: 255, count: w * pageRows * 4)
@@ -719,7 +1117,7 @@ public enum SmokeTestRunner {
                 return false
             }
 
-            print("[smoke] 6/7 验证本地离线 Vision OCR 中英文识别与二维码解析...")
+            print("[smoke] 6/8 验证本地离线 Vision OCR 中英文识别与二维码解析...")
             let ocrW = 680
             let ocrH = 180
             guard let ocrCtx = CGContext(
@@ -779,7 +1177,7 @@ public enum SmokeTestRunner {
                 }
             }
 
-            print("[smoke] 7/7 验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...")
+            print("[smoke] 7/8 验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...")
             let overlayOK: Bool = MainActor.assumeIsolated {
                 let app = NSApplication.shared
                 app.setActivationPolicy(.accessory)
@@ -871,7 +1269,7 @@ public enum SmokeTestRunner {
                     "tool.rect", "tool.ellipse", "tool.line", "tool.arrow", "tool.freehand",
                     "tool.blur", "tool.text", "tool.number", "tool.glow",
                     "output.pin", "edit.undo", "output.ocr", "file.cancel",
-                    "output.longshot", "file.save", "file.copy"
+                    "output.longshot", "output.record", "file.save", "file.copy"
                 ]
                 var toolbarExactMatch = false
                 if let sample = coordinator.renderToolbarVerificationSample(selection: sampleSel) {
@@ -1124,6 +1522,12 @@ public enum SmokeTestRunner {
 
             guard MainActor.assumeIsolated({ runCaptureStabilityChecks() }) else {
                 fputs("FAIL: Capture stability regression checks failed\n", stderr)
+                return false
+            }
+
+            print("[smoke] 8/8 验证屏幕录像 H.264 MP4 + HEVC MOV Alpha + 双声道实时混音 + 暂停时间轴归一化 + 动态 GIF 编码管线...")
+            guard runHeadlessRecordingPipelineChecks(in: tempDir) else {
+                fputs("FAIL: Screen recording pipeline smoke check failed\n", stderr)
                 return false
             }
             print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")

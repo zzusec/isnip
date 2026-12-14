@@ -490,6 +490,13 @@ public enum OutputService {
         pb.setString(text, forType: .string)
     }
 
+    public static func copyFileToClipboard(_ fileURL: URL) {
+        SmartClipboardController.shared.clearOwnership()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([fileURL as NSURL])
+    }
+
     public static func readImageFromClipboard() -> (cgImage: CGImage, pointSize: NSSize)? {
         let pb = NSPasteboard.general
         guard let nsImage = NSImage(pasteboard: pb) else { return nil }
@@ -871,6 +878,100 @@ public enum OutputService {
             return nil
         }
     }
+
+    public static func saveRecording(
+        outcome: ScreenRecordingOutcome,
+        config: inout AirSnipConfig,
+        forceDialog: Bool = false,
+        configSaveURL: URL = AirSnipConfig.defaultConfigFileURL()
+    ) -> URL? {
+        let fm = FileManager.default
+        defer {
+            if fm.fileExists(atPath: outcome.temporaryFileURL.path) {
+                try? fm.removeItem(at: outcome.temporaryFileURL)
+            }
+        }
+
+        let ext = outcome.format.fileExtension
+        let baseName = config.nameStyle.formatBaseName()
+
+        if !forceDialog && !config.askBeforeSave {
+            let dir = defaultSaveDirectoryURL(for: config)
+            let dest = uniqueSaveDestinationURL(directory: dir, baseName: baseName, ext: ext)
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
+                }
+                do {
+                    try fm.moveItem(at: outcome.temporaryFileURL, to: dest)
+                } catch {
+                    try fm.copyItem(at: outcome.temporaryFileURL, to: dest)
+                }
+                if config.recording.copyFileToClipboard {
+                    copyFileToClipboard(dest)
+                }
+                return dest
+            } catch {
+                // Fall back to Save As panel so recorded video is never lost
+            }
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSSavePanel()
+        panel.title = L10n.tr("保存屏幕录像", "Save Screen Recording", in: config.language)
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        switch outcome.format {
+        case .gif:
+            panel.allowedContentTypes = [.gif]
+        case .mov:
+            panel.allowedContentTypes = [.quickTimeMovie]
+        case .mp4:
+            panel.allowedContentTypes = [.mpeg4Movie]
+        }
+        panel.nameFieldStringValue = "\(baseName).\(ext)"
+
+        let defaultDir = defaultSaveDirectoryURL(for: config)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: defaultDir.path, isDirectory: &isDir), isDir.boolValue {
+            panel.directoryURL = defaultDir
+        } else {
+            panel.directoryURL = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        }
+
+        guard panel.runModal() == .OK, var chosenURL = panel.url else {
+            return nil
+        }
+        if chosenURL.pathExtension.lowercased() != ext {
+            chosenURL = chosenURL.deletingPathExtension().appendingPathExtension(ext)
+        }
+
+        do {
+            try fm.createDirectory(at: chosenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: chosenURL.path) {
+                try fm.removeItem(at: chosenURL)
+            }
+            do {
+                try fm.moveItem(at: outcome.temporaryFileURL, to: chosenURL)
+            } catch {
+                try fm.copyItem(at: outcome.temporaryFileURL, to: chosenURL)
+            }
+            config.lastSaveDirectory = chosenURL.deletingLastPathComponent().path
+            try? config.save(to: configSaveURL)
+            if config.recording.copyFileToClipboard {
+                copyFileToClipboard(chosenURL)
+            }
+            return chosenURL
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.tr("保存失败", "Failed to Save", in: config.language)
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -884,6 +985,7 @@ public final class GlobalHotkeyManager {
         case windowCapture = 6
         case translateSelection = 7
         case translateCapture = 8
+        case recordCapture = 9
     }
 
     private static let globalSignature = OSType(0x4153_4E50)    // 'ASNP'
@@ -1004,6 +1106,7 @@ public final class GlobalHotkeyManager {
             (.screenshot, L10n.tr("截图", "Capture Area", in: lang), hotkeys.screenshot),
             (.windowCapture, L10n.tr("窗体截图", "Capture Window", in: lang), hotkeys.windowCapture),
             (.longshotCapture, L10n.tr("页面长截图", "Scrolling Capture", in: lang), hotkeys.longshotCapture),
+            (.recordCapture, L10n.tr("屏幕录像", "Record Screen", in: lang), hotkeys.recordCapture),
             (.ocrCapture, L10n.tr("截图识字", "Capture & OCR", in: lang), hotkeys.ocrCapture),
             (.translateSelection, L10n.tr("划词翻译", "Translate Selection", in: lang), hotkeys.translateSelection),
             (.translateCapture, L10n.tr("截图翻译", "Capture & Translate", in: lang), hotkeys.translateCapture),
@@ -1122,7 +1225,7 @@ public struct UpdateReleaseInfo: Equatable, Sendable {
 
 public enum UpdateChecker {
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.20"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.21"
     }
 
     public static var releaseRepo: String {
@@ -1217,14 +1320,39 @@ public enum UpdateChecker {
 public enum ToastHUD {
     private static var activeWindow: NSPanel?
     private static var dismissTask: Task<Void, Never>?
+    private static var activeActionTarget: ToastActionTarget?
+
+    @MainActor
+    private final class ToastActionTarget: NSObject {
+        let onClick: @MainActor () -> Void
+        init(onClick: @escaping @MainActor () -> Void) {
+            self.onClick = onClick
+        }
+        @objc func handleClick() {
+            onClick()
+            ToastHUD.dismissImmediately()
+        }
+    }
+
+    public static func dismissImmediately() {
+        dismissTask?.cancel()
+        dismissTask = nil
+        activeActionTarget = nil
+        activeWindow?.orderOut(nil)
+        activeWindow?.contentView = nil
+        activeWindow = nil
+    }
 
     public static func show(
         _ message: String,
         symbol: String = "checkmark",
         tint: NSColor? = nil,
-        duration: Double = 1.45
+        duration: Double = 1.45,
+        actionTitle: String? = nil,
+        onAction: (@MainActor () -> Void)? = nil
     ) {
         dismissTask?.cancel()
+        activeActionTarget = nil
         activeWindow?.orderOut(nil)
 
         let screen = NSScreen.main ?? NSScreen.screens.first
@@ -1243,13 +1371,20 @@ public enum ToastHUD {
         let iconTint = tint ?? primaryText
 
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        let actionFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let hasAction = (actionTitle != nil && onAction != nil)
+        let actionBtnW: CGFloat = hasAction
+            ? ceil(((actionTitle ?? "") as NSString).size(withAttributes: [.font: actionFont]).width) + 18
+            : 0
+        let actionExtraW: CGFloat = hasAction ? (actionBtnW + 10) : 0
+
         let rawTextWidth = ceil((message as NSString).size(withAttributes: [.font: font]).width)
-        let maxW = min(screenFrame.width - 48, 520)
+        let maxW = min(screenFrame.width - 48, 560)
         let iconSide: CGFloat = 15
         let iconGap: CGFloat = 7
-        let maxTextW = max(60, maxW - 28 - iconSide - iconGap)
+        let maxTextW = max(60, maxW - 28 - iconSide - iconGap - actionExtraW)
         let textWidth = min(rawTextWidth, maxTextW)
-        let groupW = iconSide + iconGap + textWidth
+        let groupW = iconSide + iconGap + textWidth + actionExtraW
         let w = min(maxW, max(116, ceil(groupW + 28)))
         let h: CGFloat = 34
 
@@ -1279,7 +1414,7 @@ public enum ToastHUD {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .statusBar
-        panel.ignoresMouseEvents = true
+        panel.ignoresMouseEvents = !hasAction
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let cardView = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
@@ -1314,6 +1449,31 @@ public enum ToastHUD {
         )
         cardView.addSubview(label)
 
+        if let actionTitle, let onAction {
+            let target = ToastActionTarget(onClick: onAction)
+            activeActionTarget = target
+            let btn = NSButton(frame: NSRect(
+                x: groupStartX + iconSide + iconGap + textWidth + 10,
+                y: round((h - 22) * 0.5),
+                width: actionBtnW,
+                height: 22
+            ))
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 5.5
+            btn.layer?.cornerCurve = .continuous
+            btn.layer?.backgroundColor = (isDark
+                ? NSColor(srgbRed: 0.20, green: 0.20, blue: 0.23, alpha: 1.0)
+                : NSColor(srgbRed: 0.93, green: 0.93, blue: 0.95, alpha: 1.0)).cgColor
+            btn.attributedTitle = NSAttributedString(
+                string: actionTitle,
+                attributes: [.font: actionFont, .foregroundColor: primaryText]
+            )
+            btn.target = target
+            btn.action = #selector(ToastActionTarget.handleClick)
+            cardView.addSubview(btn)
+        }
+
         panel.contentView = cardView
         panel.alphaValue = 0
         panel.orderFrontRegardless()
@@ -1337,6 +1497,7 @@ public enum ToastHUD {
                 Task { @MainActor in
                     panel.orderOut(nil)
                     if activeWindow === panel {
+                        activeActionTarget = nil
                         panel.contentView = nil
                         activeWindow = nil
                     }

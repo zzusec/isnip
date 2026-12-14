@@ -25,9 +25,10 @@ final class AirSnipCoreTests: XCTestCase {
 
     func testToolbar24SlotsVisibilityAndSettleFallback() {
         let all = ToolbarSlot.allOrdered
-        XCTAssertEqual(all.count, 24)
-        XCTAssertEqual(Set(all.map(\.key)).count, 24)
-        XCTAssertEqual(Set(all.map(\.label)).count, 24)
+        XCTAssertEqual(all.count, 25)
+        XCTAssertEqual(Set(all.map(\.key)).count, 25)
+        XCTAssertEqual(Set(all.map(\.label)).count, 25)
+        XCTAssertTrue(all.contains(.record))
 
         var vis = ToolbarVisibilityConfig()
         for g in ToolbarGroup.allCases {

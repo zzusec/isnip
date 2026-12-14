@@ -24,9 +24,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.20</string>
+    <string>0.3.21</string>
     <key>CFBundleVersion</key>
-    <string>27</string>
+    <string>28</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -36,7 +36,9 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>iSnip 需要屏幕录制权限以完成截图、页面长截图、标注、贴图与离线文字识别。</string>
+    <string>iSnip 需要屏幕录制与系统录音权限以完成截图、页面长截图、屏幕录像、标注、贴图与离线文字识别。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>iSnip 在开启录屏麦克风开关时需要麦克风权限以录制讲解声音。</string>
     <key>AirSnipUpdateRepository</key>
     <string>zzusec/isnip</string>
 </dict>
