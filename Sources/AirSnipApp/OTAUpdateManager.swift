@@ -21,6 +21,13 @@ public enum OTAUpdatePhase: Equatable {
         }
     }
 
+    public var isInstalling: Bool {
+        if case .installing = self {
+            return true
+        }
+        return false
+    }
+
     public var associatedRelease: UpdateReleaseInfo? {
         switch self {
         case .ready(let rel),
@@ -194,8 +201,15 @@ private final class OTADownloadClient: NSObject, URLSessionDownloadDelegate, @un
 /// Manages periodic background update checks, automatic reminder prompts, and verified in-app OTA installation.
 @MainActor
 public final class OTAUpdateManager: ObservableObject {
+    public enum LastCheckOutcome: Equatable {
+        case none
+        case upToDate
+        case failed(String)
+    }
+
     @Published public private(set) var phase: OTAUpdatePhase = .idle
     @Published public private(set) var availableRelease: UpdateReleaseInfo?
+    @Published public private(set) var lastCheckOutcome: LastCheckOutcome = .none
     @Published public var appLanguage: AppLanguage = .system
 
     private weak var appController: AirSnipAppController?
@@ -203,6 +217,7 @@ public final class OTAUpdateManager: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var lastCheckDate: Date = .distantPast
     private var isCheckingInFlight = false
+    private var promotedToManualCheck = false
     private var installGeneration: UInt64 = 0
     private var autoPromptedVersions: Set<String> = []
     private var activeTask: Task<Void, Never>?
@@ -264,7 +279,22 @@ public final class OTAUpdateManager: ObservableObject {
         }
     }
 
+    public func refreshTheme(_ theme: ThemeSetting) {
+        guard let win = updateWindow else { return }
+        applyTheme(theme, to: win)
+    }
+
     public func checkManually() {
+        if case .checking = phase {
+            return
+        }
+        if isCheckingInFlight {
+            promotedToManualCheck = true
+            if !phase.isBusy {
+                phase = .checking
+            }
+            return
+        }
         guard !phase.isBusy else {
             presentUpdateWindow()
             return
@@ -276,8 +306,11 @@ public final class OTAUpdateManager: ObservableObject {
 
     public func presentAvailableUpdate() {
         if let rel = availableRelease {
-            if case .idle = phase {
+            switch phase {
+            case .idle, .failed:
                 phase = .ready(rel)
+            default:
+                break
             }
             presentUpdateWindow()
         } else {
@@ -288,10 +321,14 @@ public final class OTAUpdateManager: ObservableObject {
     public func performCheck(userInitiated: Bool) async {
         guard !phase.isBusy, !isCheckingInFlight else { return }
         isCheckingInFlight = true
-        defer { isCheckingInFlight = false }
+        promotedToManualCheck = false
+        defer {
+            isCheckingInFlight = false
+            promotedToManualCheck = false
+        }
 
-        let lang = appController?.config.language ?? appLanguage
-        appLanguage = lang
+        let initialLang = appController?.config.language ?? appLanguage
+        appLanguage = initialLang
         lastCheckDate = Date()
 
         let previousRelease = availableRelease
@@ -300,17 +337,25 @@ public final class OTAUpdateManager: ObservableObject {
         }
 
         let result = await UpdateChecker.checkLatest()
-        // Never clobber an active download/verification/install started while a background check was in flight.
-        if !userInitiated && phase.isBusy {
+        let effectiveUserInitiated = userInitiated || promotedToManualCheck
+        let lang = appController?.config.language ?? appLanguage
+        appLanguage = lang
+
+        // Never clobber an active download/verification/install started while a check was in flight.
+        switch phase {
+        case .downloading, .verifying, .installing:
             return
+        default:
+            break
         }
 
         switch result {
         case .success(let rel?):
             availableRelease = rel
+            lastCheckOutcome = .none
             phase = .ready(rel)
             let isSkipped = appController?.config.skippedVersion == rel.version
-            if userInitiated {
+            if effectiveUserInitiated {
                 presentUpdateWindow()
             } else if !isSkipped && !autoPromptedVersions.contains(rel.version) {
                 autoPromptedVersions.insert(rel.version)
@@ -318,8 +363,9 @@ public final class OTAUpdateManager: ObservableObject {
             }
         case .success(nil):
             availableRelease = nil
+            lastCheckOutcome = .upToDate
             phase = .idle
-            if userInitiated {
+            if effectiveUserInitiated {
                 ToastHUD.show(
                     L10n.tr("已是最新版本 v\(UpdateChecker.currentVersion)", "Up to date (v\(UpdateChecker.currentVersion))", in: lang),
                     symbol: "checkmark"
@@ -329,9 +375,10 @@ public final class OTAUpdateManager: ObservableObject {
             if let prev = previousRelease {
                 phase = .ready(prev)
             } else {
+                lastCheckOutcome = .failed(err.localizedDescription)
                 phase = .idle
             }
-            if userInitiated {
+            if effectiveUserInitiated {
                 ToastHUD.show(
                     L10n.tr("检查更新失败：\(err.localizedDescription)", "Update check failed: \(err.localizedDescription)", in: lang),
                     symbol: "exclamationmark.circle",
@@ -460,6 +507,7 @@ public final class OTAUpdateManager: ObservableObject {
     }
 
     public func cancelDownload() {
+        guard !phase.isInstalling else { return }
         installGeneration &+= 1
         activeDownloadClient?.cancel()
         activeDownloadClient = nil
@@ -488,8 +536,12 @@ public final class OTAUpdateManager: ObservableObject {
     }
 
     public func dismissWindow() {
-        if phase.isBusy {
+        if phase.isBusy && !phase.isInstalling {
             cancelDownload()
+        }
+        guard !phase.isInstalling else { return }
+        if case .failed = phase, let rel = availableRelease {
+            phase = .ready(rel)
         }
         guard let win = updateWindow else { return }
         win.orderOut(nil)
@@ -497,6 +549,9 @@ public final class OTAUpdateManager: ObservableObject {
     }
 
     private func presentUpdateWindow() {
+        if case .failed = phase, let rel = availableRelease {
+            phase = .ready(rel)
+        }
         NSApp.activate(ignoringOtherApps: true)
         if let existing = updateWindow {
             applyTheme(appController?.config.theme ?? .follow, to: existing)
@@ -533,8 +588,10 @@ public final class OTAUpdateManager: ObservableObject {
         ) { [weak self, weak win] _ in
             Task { @MainActor [weak self, weak win] in
                 guard let self, let win else { return }
-                if self.phase.isBusy {
+                if self.phase.isBusy && !self.phase.isInstalling {
                     self.cancelDownload()
+                } else if case .failed = self.phase, let rel = self.availableRelease {
+                    self.phase = .ready(rel)
                 }
                 self.releaseWindowOnNextRunloop(win)
             }
@@ -583,6 +640,23 @@ public final class OTAUpdateManager: ObservableObject {
             .appendingPathComponent("io.zzusec.airsnip", isDirectory: true)
             .appendingPathComponent("ota", isDirectory: true)
         try fm.createDirectory(at: otaBase, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let staleCutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        if let existing = try? fm.contentsOfDirectory(
+            at: otaBase,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in existing where entry.lastPathComponent.hasPrefix("stage-") {
+                let attrs = try? fm.attributesOfItem(atPath: entry.path)
+                let mtime = (attrs?[.modificationDate] as? Date)
+                    ?? (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let mtime, mtime < staleCutoff {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
+
         let stage = otaBase.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return stage
@@ -928,7 +1002,10 @@ private struct OTAUpdateCardView: View {
 
             Spacer()
 
-            if manager.phase.isBusy {
+            if manager.phase.isInstalling {
+                // Irreversible atomic swap phase: omit cancel button so install cannot be corrupted mid-swap
+                EmptyView()
+            } else if manager.phase.isBusy {
                 Button(L10n.tr("取消", "Cancel", in: lang)) {
                     manager.cancelDownload()
                 }

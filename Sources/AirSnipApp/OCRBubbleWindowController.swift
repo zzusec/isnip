@@ -5,6 +5,11 @@ import Translation
 import AirSnipCore
 
 struct TextTranslationRequest: Equatable {
+    private static let supportedAutoDetectLanguages: Set<String> = [
+        "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es",
+        "it", "pt", "ru", "ar", "nl", "pl", "th", "tr", "uk", "vi", "id", "hi"
+    ]
+
     let id = UUID()
     let text: String
     let sourceLanguage: String
@@ -14,14 +19,110 @@ struct TextTranslationRequest: Equatable {
         self.text = text
         self.targetLanguage = targetLanguage
         if sourceLanguage == "auto" {
-            let prose = text.replacingOccurrences(
-                of: #"https?://[^\s<>()\[\]，。；！？、]+|(?:[A-Za-z0-9_.~:+-]*[/\\])+[A-Za-z0-9_.~:@%+?=&#!-]*"#,
-                with: " ", options: .regularExpression
-            ).trimmingCharacters(in: .whitespacesAndNewlines)
-            self.sourceLanguage = NLLanguageRecognizer.dominantLanguage(for: prose)?.rawValue ?? "auto"
+            let prose = Self.extractProseForLanguageDetection(from: text)
+            guard !prose.isEmpty,
+                  prose.contains(where: { $0.isLetter || OCRLinesJoiner.isCJK($0) }) else {
+                self.sourceLanguage = "auto"
+                return
+            }
+            let recognizer = NLLanguageRecognizer()
+            recognizer.processString(prose)
+            guard let dominant = recognizer.dominantLanguage,
+                  dominant != .undetermined else {
+                self.sourceLanguage = "auto"
+                return
+            }
+            var detectedTag = dominant.rawValue
+            if detectedTag == "und" || detectedTag == "auto" {
+                self.sourceLanguage = "auto"
+                return
+            }
+            let hypotheses = recognizer.languageHypotheses(withMaximum: 5)
+            var confidence = hypotheses[dominant] ?? 0.0
+
+            // `NLLanguageRecognizer` biases short shared-Hanzi strings (e.g. "你好") toward `zh-Hant`
+            // even when 100% of characters are valid Simplified Chinese. Only keep `zh-Hant` when the
+            // text actually contains Traditional-specific glyphs (or when target is `zh-Hant`).
+            if detectedTag == "zh-Hant", !Self.isSameTranslationLanguage("zh-Hant", targetLanguage) {
+                let simplified = prose.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? prose
+                if simplified == prose {
+                    detectedTag = "zh-Hans"
+                    confidence = (hypotheses[.traditionalChinese] ?? 0.0) + (hypotheses[.simplifiedChinese] ?? 0.0)
+                }
+            }
+
+            if confidence >= 0.75 && Self.supportedAutoDetectLanguages.contains(detectedTag) {
+                self.sourceLanguage = detectedTag
+            } else if Self.isSameTranslationLanguage(detectedTag, targetLanguage) && confidence >= 0.12 {
+                self.sourceLanguage = detectedTag
+            } else {
+                // Delegate ambiguous / low-confidence texts to Apple `TranslationSession` (`source: nil`).
+                self.sourceLanguage = "auto"
+            }
         } else {
             self.sourceLanguage = sourceLanguage
         }
+    }
+
+    static func extractProseForLanguageDetection(from text: String) -> String {
+        text.replacingOccurrences(
+            of: #"https?://[^\s<>()\[\]，。；！？、]+|(?:[A-Za-z0-9_.~:+-]*[/\\])+[A-Za-z0-9_.~:@%+?=&#!-]*"#,
+            with: " ",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func hasTranslatableProse(in text: String) -> Bool {
+        let strippedURLs = text.replacingOccurrences(
+            of: #"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)[^\s<>()\[\]，。；！？、]+"#,
+            with: " ",
+            options: .regularExpression
+        )
+        return strippedURLs.contains { $0.isLetter || OCRLinesJoiner.isCJK($0) }
+    }
+
+    static func isSameTranslationLanguage(_ source: String, _ target: String) -> Bool {
+        guard source != "auto", source != "und", target != "auto", target != "und" else {
+            return false
+        }
+        let srcLang = Locale.Language(identifier: source)
+        let dstLang = Locale.Language(identifier: target)
+        guard let srcCode = srcLang.languageCode,
+              let dstCode = dstLang.languageCode,
+              srcCode == dstCode else {
+            return false
+        }
+        if srcCode.identifier == "zh" {
+            let srcScript = srcLang.script?.identifier
+                ?? (source.localizedCaseInsensitiveContains("hant") ? "Hant" : "Hans")
+            let dstScript = dstLang.script?.identifier
+                ?? (target.localizedCaseInsensitiveContains("hant") ? "Hant" : "Hans")
+            return srcScript == dstScript
+        }
+        return true
+    }
+
+    static func couldMatchTargetLanguage(text: String, targetLanguage: String) -> Bool {
+        let prose = extractProseForLanguageDetection(from: text)
+        guard !prose.isEmpty, hasTranslatableProse(in: text) else {
+            return true
+        }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(prose)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 5)
+        for (lang, prob) in hypotheses where prob >= 0.05 {
+            let candidateTag = lang.rawValue
+            if candidateTag == "zh-Hant" {
+                let simplified = prose.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? prose
+                if simplified == prose {
+                    if isSameTranslationLanguage("zh-Hans", targetLanguage) { return true }
+                }
+            }
+            if isSameTranslationLanguage(candidateTag, targetLanguage) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -51,6 +152,7 @@ public final class OCRBubbleManager: ObservableObject {
     @Published public var sourceImage: CGImage?
     @Published public var isPinnedOnTop: Bool = true {
         didSet {
+            panel?.isFloatingPanel = isPinnedOnTop
             panel?.level = isPinnedOnTop ? .floating : .normal
         }
     }
@@ -80,6 +182,7 @@ public final class OCRBubbleManager: ObservableObject {
     @Published private(set) var translationRequest: TextTranslationRequest?
     @Published public private(set) var isTranslationVisible = false
     @Published public private(set) var isTranslating = false
+    @Published public private(set) var hasTranslatedOnce = false
     @Published public private(set) var translatedText = ""
     @Published public private(set) var translationError: String?
     @Published public var translationSourceLanguage = "auto" {
@@ -97,9 +200,12 @@ public final class OCRBubbleManager: ObservableObject {
 
     private var rawRecognizedText: String = ""
     private var paragraphRecognizedText: String = ""
+    private var unmergedUserEditedText: String?
+    private var mergedFromUserEditedText: String?
     private var detectBarcodesEnabled: Bool = true
     private var suppressCallback: Bool = false
     private var translateAfterRecognition = false
+    private var needsInitialTranslationHeightSync = false
 
     private var panel: KeyableBubblePanel?
     private var recognitionTask: Task<Void, Never>?
@@ -126,7 +232,11 @@ public final class OCRBubbleManager: ObservableObject {
         self.translationSourceLanguage = "auto"
         suppressCallback = false
         self.translateAfterRecognition = translateOnCompletion
+        self.needsInitialTranslationHeightSync = translateOnCompletion
         self.isTranslationVisible = translateOnCompletion
+        self.hasTranslatedOnce = false
+        self.unmergedUserEditedText = nil
+        self.mergedFromUserEditedText = nil
         clearTranslation()
 
         self.sourceImage = rawSelectionImage
@@ -147,7 +257,11 @@ public final class OCRBubbleManager: ObservableObject {
         sourceImage = nil
         rawRecognizedText = ""
         paragraphRecognizedText = ""
+        unmergedUserEditedText = nil
+        mergedFromUserEditedText = nil
         translateAfterRecognition = false
+        needsInitialTranslationHeightSync = false
+        hasTranslatedOnce = false
         isRecognizing = false
         errorMessage = nil
         barcodes = []
@@ -168,10 +282,13 @@ public final class OCRBubbleManager: ObservableObject {
     private func startRecognition(on image: CGImage) {
         self.isRecognizing = true
         self.errorMessage = nil
+        self.hasTranslatedOnce = false
         self.text = ""
         self.barcodes = []
         self.rawRecognizedText = ""
         self.paragraphRecognizedText = ""
+        self.unmergedUserEditedText = nil
+        self.mergedFromUserEditedText = nil
 
         let lang = selectedLanguage
         let wantBarcodes = detectBarcodesEnabled
@@ -192,8 +309,9 @@ public final class OCRBubbleManager: ObservableObject {
                 if result.isEmpty {
                     self.errorMessage = L10n.tr("未识别到文字", "No text detected", in: self.appLanguage)
                 } else {
+                    let hasRawOCRText = !result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let chosen: String
-                    if result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !hasRawOCRText {
                         chosen = result.barcodes.joined(separator: "\n")
                         self.rawRecognizedText = chosen
                         self.paragraphRecognizedText = chosen
@@ -205,7 +323,14 @@ public final class OCRBubbleManager: ObservableObject {
                         OutputService.copyStringToClipboard(chosen)
                         self.triggerCopiedFeedback()
                     }
-                    if self.translateAfterRecognition { self.requestTranslation() }
+                    if self.translateAfterRecognition {
+                        if hasRawOCRText && TextTranslationRequest.hasTranslatableProse(in: chosen) {
+                            self.requestTranslation()
+                        } else if self.needsInitialTranslationHeightSync {
+                            self.needsInitialTranslationHeightSync = false
+                            self.adaptPanelHeightForTranslationIfNeeded()
+                        }
+                    }
                 }
             } catch {
                 guard !Task.isCancelled, let self else { return }
@@ -219,13 +344,29 @@ public final class OCRBubbleManager: ObservableObject {
         guard !rawRecognizedText.isEmpty else { return }
         if mergeLineBreaks {
             if text == rawRecognizedText {
+                unmergedUserEditedText = nil
+                mergedFromUserEditedText = nil
                 text = paragraphRecognizedText
             } else {
-                text = OCRLinesJoiner.mergeWrappedParagraphs(text)
+                unmergedUserEditedText = text
+                let merged = OCRLinesJoiner.mergeWrappedParagraphs(text)
+                mergedFromUserEditedText = merged
+                text = merged
             }
         } else {
-            if text == paragraphRecognizedText {
+            if let savedUnmerged = unmergedUserEditedText,
+               let expectedMerged = mergedFromUserEditedText,
+               text == expectedMerged {
+                unmergedUserEditedText = nil
+                mergedFromUserEditedText = nil
+                text = savedUnmerged
+            } else if text == paragraphRecognizedText {
+                unmergedUserEditedText = nil
+                mergedFromUserEditedText = nil
                 text = rawRecognizedText
+            } else {
+                unmergedUserEditedText = nil
+                mergedFromUserEditedText = nil
             }
         }
     }
@@ -236,11 +377,6 @@ public final class OCRBubbleManager: ObservableObject {
         triggerCopiedFeedback()
     }
 
-    public func copyBarcode(_ payload: String) {
-        OutputService.copyStringToClipboard(payload)
-        ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage))
-    }
-
     private func clearTranslation() {
         translationRequest = nil
         translatedText = ""
@@ -249,20 +385,27 @@ public final class OCRBubbleManager: ObservableObject {
         isTranslating = false
     }
 
+    private func adaptPanelHeightForTranslationIfNeeded() {
+        guard let panel else { return }
+        var frame = panel.frame
+        let bounds = (panel.screen ?? NSScreen.main)?.visibleFrame ?? frame
+        frame.size.width = max(400, frame.width)
+        frame.size.height = min(max(frame.height, preferredPanelHeight), bounds.height - 24)
+        frame.origin.x = max(bounds.minX + 12, min(frame.origin.x, bounds.maxX - frame.width - 12))
+        frame.origin.y = max(bounds.minY + 12, min(panel.frame.maxY - frame.height, bounds.maxY - frame.height - 12))
+        panel.setFrame(frame, display: true)
+    }
+
     public func requestTranslation() {
         let wasVisible = isTranslationVisible
+        let shouldAdaptHeight = !wasVisible || needsInitialTranslationHeightSync
+        needsInitialTranslationHeightSync = false
         clearTranslation()
         isTranslationVisible = true
         if sourceImage != nil { translateAfterRecognition = true }
         panel?.minSize = NSSize(width: 400, height: 350)
-        if !wasVisible, let panel {
-            var frame = panel.frame
-            let bounds = (panel.screen ?? NSScreen.main)?.visibleFrame ?? frame
-            frame.size.width = max(400, frame.width)
-            frame.size.height = min(max(frame.height, preferredPanelHeight), bounds.height - 24)
-            frame.origin.x = max(bounds.minX + 12, min(frame.origin.x, bounds.maxX - frame.width - 12))
-            frame.origin.y = max(bounds.minY + 12, min(panel.frame.maxY - frame.height, bounds.maxY - frame.height - 12))
-            panel.setFrame(frame, display: true)
+        if shouldAdaptHeight {
+            adaptPanelHeightForTranslationIfNeeded()
         }
         guard #available(macOS 15.0, *) else {
             translationError = L10n.tr("系统翻译需要 macOS 15 或更新版本。", "System Translation requires macOS 15 or later.", in: appLanguage)
@@ -279,6 +422,22 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     @available(macOS 15.0, *)
+    private static func isSameLanguageSessionError(_ error: Error, for request: TextTranslationRequest) -> Bool {
+        if TranslationError.nothingToTranslate ~= error {
+            return true
+        }
+        if TextTranslationRequest.isSameTranslationLanguage(request.sourceLanguage, request.targetLanguage) {
+            return true
+        }
+        if request.sourceLanguage == "auto",
+           TranslationError.unsupportedLanguagePairing ~= error,
+           TextTranslationRequest.couldMatchTargetLanguage(text: request.text, targetLanguage: request.targetLanguage) {
+            return true
+        }
+        return false
+    }
+
+    @available(macOS 15.0, *)
     func translate(_ request: TextTranslationRequest, using session: TranslationSession) async {
         defer {
             if translationRequest?.id == request.id && isTranslating {
@@ -287,19 +446,26 @@ public final class OCRBubbleManager: ObservableObject {
         }
         guard !Task.isCancelled, translationRequest?.id == request.id else { return }
         do {
-            if request.sourceLanguage != "auto",
-               Locale.Language(identifier: request.sourceLanguage).languageCode == Locale.Language(identifier: request.targetLanguage).languageCode {
+            if TextTranslationRequest.isSameTranslationLanguage(request.sourceLanguage, request.targetLanguage) {
                 translatedText = request.text
+                hasTranslatedOnce = true
                 isTranslating = false
                 return
             }
             let response = try await session.translate(request.text)
             guard !Task.isCancelled, translationRequest?.id == request.id else { return }
             translatedText = response.targetText
+            hasTranslatedOnce = true
             isTranslating = false
         } catch {
             guard !Task.isCancelled, translationRequest?.id == request.id else { return }
             isTranslating = false
+            if Self.isSameLanguageSessionError(error, for: request) {
+                translatedText = request.text
+                hasTranslatedOnce = true
+                translationError = nil
+                return
+            }
             switch error {
             case TranslationError.unableToIdentifyLanguage:
                 translationError = L10n.tr(
@@ -347,6 +513,10 @@ public final class OCRBubbleManager: ObservableObject {
         copiedFeedback = false
         copiedTranslationFeedback = false
         sourceImage = nil
+        unmergedUserEditedText = nil
+        mergedFromUserEditedText = nil
+        needsInitialTranslationHeightSync = false
+        hasTranslatedOnce = false
         clearTranslation()
         guard let closingPanel = panel else { return }
         closingPanel.orderOut(nil)
@@ -396,6 +566,8 @@ public final class OCRBubbleManager: ObservableObject {
         )
 
         if let existing = panel {
+            existing.isFloatingPanel = isPinnedOnTop
+            existing.level = isPinnedOnTop ? .floating : .normal
             existing.minSize = NSSize(width: isTranslationVisible ? 400 : 380, height: isTranslationVisible ? 350 : 250)
             applyTheme(theme, to: existing)
             existing.setFrame(frame, display: true)
@@ -459,12 +631,28 @@ private struct OCRBubbleCardView: View {
     @State private var hoverClose = false
 
     private func webURL(from payload: String) -> URL? {
-        guard let url = URL(string: payload),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return nil
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        func validate(_ candidate: URL?) -> URL? {
+            guard let url = candidate,
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = url.host,
+                  !host.isEmpty else {
+                return nil
+            }
+            return url
         }
-        return url
+        if let direct = validate(URL(string: trimmed)) {
+            return direct
+        }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: "#%[]")
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed),
+           let fallback = validate(URL(string: encoded)) {
+            return fallback
+        }
+        return nil
     }
 
     var body: some View {
@@ -472,7 +660,7 @@ private struct OCRBubbleCardView: View {
         let lang = manager.appLanguage
         let headerTitle: String = {
             if manager.sourceImage == nil {
-                return L10n.tr("划词翻译", "Selection Translate", in: lang)
+                return L10n.tr("划词翻译", "Translate Selection", in: lang)
             }
             if manager.isTranslationVisible {
                 return L10n.tr("截图翻译", "Capture & Translate", in: lang)
@@ -484,9 +672,11 @@ private struct OCRBubbleCardView: View {
             if manager.sourceImage == nil {
                 return "character.bubble"
             }
-            if manager.isTranslationVisible,
-               NSImage(systemSymbolName: "translate", accessibilityDescription: nil) != nil {
-                return "translate"
+            if manager.isTranslationVisible {
+                if NSImage(systemSymbolName: "translate", accessibilityDescription: nil) != nil {
+                    return "translate"
+                }
+                return "character.book.closed"
             }
             return "text.viewfinder"
         }()
@@ -661,10 +851,11 @@ private struct OCRBubbleCardView: View {
                     )
                 }
 
+                let showRetranslateLabel = manager.hasTranslatedOnce || !manager.translatedText.isEmpty
                 Button(
-                    manager.translatedText.isEmpty
-                        ? L10n.tr("翻译", "Translate", in: lang)
-                        : L10n.tr("重新翻译", "Retranslate", in: lang)
+                    showRetranslateLabel
+                        ? L10n.tr("重新翻译", "Retranslate", in: lang)
+                        : L10n.tr("翻译", "Translate", in: lang)
                 ) {
                     editorFocused = false
                     manager.requestTranslation()
@@ -672,7 +863,11 @@ private struct OCRBubbleCardView: View {
                 .buttonStyle(MagpiePillButtonStyle(role: .bordered))
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(copyDisabled || manager.isTranslating)
-                .help(L10n.tr("翻译原文 (⌘Enter)", "Translate (⌘Enter)", in: lang))
+                .help(
+                    showRetranslateLabel
+                        ? L10n.tr("重新翻译原文 (⌘Enter)", "Retranslate (⌘Enter)", in: lang)
+                        : L10n.tr("翻译原文 (⌘Enter)", "Translate (⌘Enter)", in: lang)
+                )
             }
         }
         .environment(\.appLanguage, lang)
@@ -763,10 +958,19 @@ private struct OCRBubbleCardView: View {
     }
 
     private func languageBar(palette p: MagpiePalette, lang: AppLanguage) -> some View {
-        HStack(spacing: 8) {
+        let sourceOptions: [(String, String)] = {
+            var list = TranslationConfig.languageOptions.map { ($0.tag, $0.label) }
+            if !list.contains(where: { $0.0 == "zh-Hant" }) {
+                let idx = list.firstIndex(where: { $0.0 == "zh-Hans" }).map { $0 + 1 } ?? 0
+                list.insert(("zh-Hant", "繁體中文"), at: idx)
+            }
+            return [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + list
+        }()
+
+        return HStack(spacing: 8) {
             MagpieMenuPicker(
                 L10n.tr("原文语言", "Source Language", in: lang),
-                options: [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
+                options: sourceOptions,
                 selection: $manager.translationSourceLanguage,
                 minWidth: 112,
                 compact: true
@@ -856,6 +1060,7 @@ private struct OCRBubbleCardView: View {
     }
 
     private func translationHint(in lang: AppLanguage) -> String {
+        let showRetranslateLabel = manager.hasTranslatedOnce || !manager.translatedText.isEmpty
         if manager.isTranslating {
             return L10n.tr("首次使用可能需要按系统提示下载语言包。", "First-time translation may prompt to download a language pack.", in: lang)
         }
@@ -866,9 +1071,15 @@ private struct OCRBubbleCardView: View {
             return L10n.tr("请先重试文字识别，再翻译。", "Retry text recognition first, then translate.", in: lang)
         }
         if manager.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return L10n.tr("输入或粘贴原文后，点击「翻译」。", "Enter or paste source text, then click Translate.", in: lang)
+            let btnTitle = showRetranslateLabel
+                ? L10n.tr("重新翻译", "Retranslate", in: lang)
+                : L10n.tr("翻译", "Translate", in: lang)
+            return L10n.tr("输入或粘贴原文后，点击「\(btnTitle)」。", "Enter or paste source text, then click \(btnTitle).", in: lang)
         }
-        return L10n.tr("原文已修改，点击「翻译」或按 ⌘Enter 更新译文。", "Source modified — click Retranslate or press ⌘Enter.", in: lang)
+        if showRetranslateLabel {
+            return L10n.tr("原文已修改，点击「重新翻译」或按 ⌘Enter 更新译文。", "Source modified — click Retranslate or press ⌘Enter.", in: lang)
+        }
+        return L10n.tr("点击「翻译」或按 ⌘Enter 开始翻译。", "Click Translate or press ⌘Enter to translate.", in: lang)
     }
 }
 

@@ -9,9 +9,16 @@ private let dingDingServiceURL = URL(string: "https://dingding.yinso.com")!
 public final class SettingsWindowController {
     private var window: NSWindow?
     private weak var appController: AirSnipAppController?
+    nonisolated(unsafe) private var windowCloseObserver: NSObjectProtocol?
 
     public init(appController: AirSnipAppController) {
         self.appController = appController
+    }
+
+    deinit {
+        if let obs = windowCloseObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     public func show() {
@@ -34,7 +41,7 @@ public final class SettingsWindowController {
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
-        win.minSize = NSSize(width: 760, height: 500)
+        win.minSize = NSSize(width: 860, height: 520)
 
         let toolbar = NSToolbar(identifier: "io.zzusec.airsnip.settings.toolbar")
         toolbar.showsBaselineSeparator = false
@@ -46,11 +53,24 @@ public final class SettingsWindowController {
         applyTheme(appController.config.theme, to: win)
         win.contentView = NSHostingView(rootView: SettingsRootView(app: appController))
         self.window = win
+        if let oldObs = windowCloseObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.appController?.hotkeyManager.setSuspended(false)
+            }
+        }
         win.orderFrontRegardless()
         win.makeKeyAndOrderFront(nil)
     }
 
     public func hide() {
+        appController?.hotkeyManager.setSuspended(false)
         window?.orderOut(nil)
     }
 
@@ -99,79 +119,10 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
-@MainActor
-final class SettingsUpdateState: ObservableObject {
-    @Published var isChecking = false
-    @Published var statusKind: StatusKind = .idle
-    @Published var latestRelease: UpdateReleaseInfo?
-
-    enum StatusKind: Equatable {
-        case idle
-        case checking
-        case available(String)
-        case upToDate
-        case failed(String)
-    }
-
-    func statusText(in lang: AppLanguage) -> String {
-        switch statusKind {
-        case .idle:
-            return ""
-        case .checking:
-            return lang.isEnglish ? "Checking for updates…" : "正在检查更新…"
-        case .available(let ver):
-            return lang.isEnglish ? "\(ver) available" : "\(ver) 可更新"
-        case .upToDate:
-            return lang.isEnglish ? "Up to date" : "已是最新版本"
-        case .failed(let msg):
-            return lang.isEnglish ? "Update check failed: \(msg)" : "检查失败：\(msg)"
-        }
-    }
-
-    func checkNow(lang: AppLanguage, showToast: Bool = false) {
-        guard !isChecking else { return }
-        isChecking = true
-        statusKind = .checking
-        Task { @MainActor in
-            let res = await UpdateChecker.checkLatest()
-            isChecking = false
-            switch res {
-            case .success(let info?):
-                latestRelease = info
-                statusKind = .available(info.version)
-                if showToast {
-                    ToastHUD.show(
-                        L10n.tr("发现新版本 v\(info.version)", "New version v\(info.version) available", in: lang),
-                        symbol: "arrow.down.circle"
-                    )
-                }
-            case .success(nil):
-                latestRelease = nil
-                statusKind = .upToDate
-                if showToast {
-                    ToastHUD.show(
-                        L10n.tr("已是最新版本 v\(UpdateChecker.currentVersion)", "Up to date (v\(UpdateChecker.currentVersion))", in: lang),
-                        symbol: "checkmark"
-                    )
-                }
-            case .failure(let err):
-                statusKind = .failed(err.localizedDescription)
-                if showToast {
-                    ToastHUD.show(
-                        L10n.tr("检查更新失败", "Update check failed", in: lang),
-                        symbol: "exclamationmark.circle"
-                    )
-                }
-            }
-        }
-    }
-}
-
 public struct SettingsRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var app: AirSnipAppController
     @ObservedObject var otaUpdater: OTAUpdateManager
-    @StateObject private var updateState = SettingsUpdateState()
     @State private var selectedTab: SettingsTab
     @State private var searchQuery: String
     @State private var recordingSlot: String?
@@ -225,7 +176,7 @@ public struct SettingsRootView: View {
                         HeaderIconButton(
                             symbol: "arrow.clockwise",
                             isActive: false,
-                            spinning: updateState.isChecking || otaUpdater.phase.isBusy,
+                            spinning: otaUpdater.phase.isBusy,
                             helpText: L10n.tr("检查更新", "Check for Updates", in: lang)
                         ) {
                             otaUpdater.checkManually()
@@ -262,11 +213,12 @@ public struct SettingsRootView: View {
                             }
                         }
                     }
+                    .layoutPriority(1)
 
-                    Spacer(minLength: 12)
+                    Spacer(minLength: 8)
 
                     SettingsSearchField(text: $searchQuery, lang: lang)
-                        .frame(width: 216)
+                        .frame(minWidth: 150, idealWidth: 208, maxWidth: 216)
                 }
                 .padding(.horizontal, 20)
                 .frame(height: 38)
@@ -277,8 +229,8 @@ public struct SettingsRootView: View {
                         if !trimmedSearch.isEmpty {
                             SettingsSearchResultsPane(
                                 app: app,
+                                otaUpdater: otaUpdater,
                                 query: trimmedSearch,
-                                updateState: updateState,
                                 recordingSlot: $recordingSlot,
                                 onSelectTab: { tab in
                                     searchQuery = ""
@@ -304,7 +256,6 @@ public struct SettingsRootView: View {
                                 AboutSettingsPane(
                                     app: app,
                                     otaUpdater: otaUpdater,
-                                    updateState: updateState,
                                     onShowDingDingQR: presentDingDingQR
                                 )
                             }
@@ -327,9 +278,16 @@ public struct SettingsRootView: View {
             }
         }
         .environment(\.appLanguage, lang)
-        .frame(minWidth: 760, idealWidth: 880, maxWidth: .infinity, minHeight: 500, idealHeight: 640, maxHeight: .infinity)
+        .frame(minWidth: 860, idealWidth: 880, maxWidth: .infinity, minHeight: 520, idealHeight: 640, maxHeight: .infinity)
         .background(p.canvasBg)
         .ignoresSafeArea(.container, edges: .top)
+        .onChange(of: recordingSlot) { _, newSlot in
+            app.hotkeyManager.setSuspended(newSlot != nil)
+        }
+        .onDisappear {
+            recordingSlot = nil
+            app.hotkeyManager.setSuspended(false)
+        }
     }
 }
 
@@ -657,8 +615,19 @@ private struct GeneralSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
+    @State private var launchAtLogin = LaunchAtLoginManager.isEnabled
     @State private var hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
     @State private var hasAccessibility = AccessibilityService.hasPermission()
+
+    private func syncSystemStates() {
+        hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
+        hasAccessibility = AccessibilityService.hasPermission()
+        let actualLaunch = LaunchAtLoginManager.isEnabled
+        launchAtLogin = actualLaunch
+        if app.config.autoStart != actualLaunch {
+            app.updateConfig { $0.autoStart = actualLaunch }
+        }
+    }
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
@@ -667,10 +636,23 @@ private struct GeneralSettingsPane: View {
             MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang)) {
                 MagpieBooleanSwitch(
                     isOn: Binding(
-                        get: { app.config.autoStart },
+                        get: { launchAtLogin },
                         set: { val in
-                            _ = LaunchAtLoginManager.setEnabled(val)
-                            app.updateConfig { $0.autoStart = val }
+                            if LaunchAtLoginManager.setEnabled(val) {
+                                launchAtLogin = val
+                                app.updateConfig { $0.autoStart = val }
+                            } else {
+                                ToastHUD.show(
+                                    L10n.tr(
+                                        "无法更改登录项，请在系统设置 → 通用 → 登录项中检查",
+                                        "Unable to change Login Item. Please check System Settings → General → Login Items",
+                                        in: lang
+                                    ),
+                                    symbol: "exclamationmark.triangle.fill",
+                                    tint: .systemOrange,
+                                    duration: 3.0
+                                )
+                            }
                         }
                     )
                 )
@@ -831,12 +813,10 @@ private struct GeneralSettingsPane: View {
             }
         }
         .onAppear {
-            hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
-            hasAccessibility = AccessibilityService.hasPermission()
+            syncSystemStates()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
-            hasAccessibility = AccessibilityService.hasPermission()
+            syncSystemStates()
         }
     }
 }
@@ -1375,43 +1355,43 @@ private struct HotkeysSettingsPane: View {
                 )
 
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), slotID: "global.screenshot", binding: app.config.hotkeys.screenshot, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), slotID: "global.screenshot", binding: app.config.hotkeys.screenshot, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.screenshot = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), slotID: "global.windowCapture", binding: app.config.hotkeys.windowCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), slotID: "global.windowCapture", binding: app.config.hotkeys.windowCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.windowCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), slotID: "global.longshotCapture", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), slotID: "global.longshotCapture", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.longshotCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), slotID: "global.recordCapture", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), slotID: "global.recordCapture", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.recordCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("独立窗体录像", "Record Window", in: lang), slotID: "global.windowRecordCapture", binding: app.config.hotkeys.windowRecordCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("独立窗体录像", "Record Window", in: lang), slotID: "global.windowRecordCapture", binding: app.config.hotkeys.windowRecordCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.windowRecordCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.ocrCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), slotID: "global.translateSelection", binding: app.config.hotkeys.translateSelection, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), slotID: "global.translateSelection", binding: app.config.hotkeys.translateSelection, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.translateSelection = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("截图翻译", "Capture & Translate", in: lang), slotID: "global.translateCapture", binding: app.config.hotkeys.translateCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("截图翻译", "Capture & Translate", in: lang), slotID: "global.translateCapture", binding: app.config.hotkeys.translateCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.translateCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("剪贴板贴图", "Pin from Clipboard", in: lang), slotID: "global.pin", binding: app.config.hotkeys.pin, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("剪贴板贴图", "Pin from Clipboard", in: lang), slotID: "global.pin", binding: app.config.hotkeys.pin, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.pin = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), slotID: "global.pinBorder", binding: app.config.hotkeys.pinBorderToggle, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), slotID: "global.pinBorder", binding: app.config.hotkeys.pinBorderToggle, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.pinBorderToggle = b }
                 }
 
@@ -1422,19 +1402,19 @@ private struct HotkeysSettingsPane: View {
                 )
 
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("重新抓屏", "Recapture Screen", in: lang), slotID: "ov.recapture", binding: app.config.hotkeys.recapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("重新抓屏", "Recapture Screen", in: lang), slotID: "ov.recapture", binding: app.config.hotkeys.recapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.recapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("进入长截图", "Enter Longshot", in: lang), slotID: "ov.longshot", binding: app.config.hotkeys.longshot, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("进入长截图", "Enter Longshot", in: lang), slotID: "ov.longshot", binding: app.config.hotkeys.longshot, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.longshot = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("进入屏幕录像", "Record Selection", in: lang), slotID: "ov.record", binding: app.config.hotkeys.record, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("进入屏幕录像", "Record Selection", in: lang), slotID: "ov.record", binding: app.config.hotkeys.record, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.record = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("选区 OCR 识字", "Selection OCR", in: lang), slotID: "ov.ocr", binding: app.config.hotkeys.ocr, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("选区 OCR 识字", "Selection OCR", in: lang), slotID: "ov.ocr", binding: app.config.hotkeys.ocr, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.ocr = b }
                 }
 
@@ -1450,7 +1430,8 @@ private struct HotkeysSettingsPane: View {
                         title: tool.shortLabel(in: lang),
                         slotID: "tool.\(tool.rawValue)",
                         binding: app.config.toolKeys.binding(for: tool),
-                        recordingSlot: $recordingSlot
+                        recordingSlot: $recordingSlot,
+                        hotkeyManager: app.hotkeyManager
                     ) { b in
                         app.updateConfig { $0.toolKeys.setBinding(b, for: tool) }
                     }
@@ -1468,12 +1449,14 @@ private struct HotkeyRow: View {
     let slotID: String
     let binding: HotkeyBinding
     @Binding var recordingSlot: String?
+    var hotkeyManager: GlobalHotkeyManager? = nil
     let onUpdate: (HotkeyBinding) -> Void
 
     @State private var eventMonitor: Any?
     @State private var isHovered = false
 
     private var isRecording: Bool { recordingSlot == slotID }
+    private var isGlobalSlot: Bool { slotID.hasPrefix("global.") || slotID.hasPrefix("s.global.") }
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
@@ -1539,11 +1522,13 @@ private struct HotkeyRow: View {
 
     private func startRecording() {
         recordingSlot = slotID
+        (hotkeyManager ?? GlobalHotkeyManager.shared)?.setSuspended(true)
         if let m = eventMonitor { NSEvent.removeMonitor(m) }
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { ev in
-            if ev.type == .otherMouseDown, let mb = MouseExtraButton(rawValue: ev.buttonNumber) {
-                onUpdate(HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: mb))
+        let mask: NSEvent.EventTypeMask = isGlobalSlot ? [.keyDown, .otherMouseDown] : [.keyDown]
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { ev in
+            if isGlobalSlot, ev.type == .otherMouseDown, let mb = MouseExtraButton(rawValue: ev.buttonNumber) {
                 stopRecording()
+                onUpdate(HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: mb))
                 return nil
             }
             if ev.type == .keyDown {
@@ -1553,8 +1538,27 @@ private struct HotkeyRow: View {
                     return nil
                 }
                 let mods = HotkeyModifiers.fromNSEventFlags(ev.modifierFlags.intersection(.deviceIndependentFlagsMask))
-                onUpdate(HotkeyBinding(keyCode: kc, modifiers: mods, mouseButton: nil))
+                if mods.isEmptyModifiers && (kc == kVK_Delete || kc == kVK_ForwardDelete) {
+                    stopRecording()
+                    onUpdate(.unbound)
+                    return nil
+                }
+                if isGlobalSlot && mods.isEmptyModifiers && !KeyCodeLabels.isFunctionKey(kc) {
+                    stopRecording()
+                    ToastHUD.show(
+                        L10n.tr(
+                            "全局热键需包含修饰键（⌘/⌥/⌃/⇧）或使用 F1–F20",
+                            "Global shortcuts require a modifier (⌘/⌥/⌃/⇧) or F1–F20",
+                            in: lang
+                        ),
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange,
+                        duration: 2.6
+                    )
+                    return nil
+                }
                 stopRecording()
+                onUpdate(HotkeyBinding(keyCode: kc, modifiers: mods, mouseButton: nil))
                 return nil
             }
             return ev
@@ -1562,10 +1566,13 @@ private struct HotkeyRow: View {
     }
 
     private func stopRecording() {
-        if recordingSlot == slotID { recordingSlot = nil }
         if let m = eventMonitor {
             NSEvent.removeMonitor(m)
             eventMonitor = nil
+        }
+        if recordingSlot == slotID {
+            recordingSlot = nil
+            (hotkeyManager ?? GlobalHotkeyManager.shared)?.setSuspended(false)
         }
     }
 }
@@ -1814,6 +1821,30 @@ private struct OCRSettingsPane: View {
         let p = MagpiePalette(colorScheme: colorScheme)
 
         MagpieCard {
+            MagpieSettingRow(
+                title: L10n.tr("默认识别语言", "Recognition Language", in: lang),
+                subtitle: L10n.tr(
+                    "使用 macOS Vision 本地离线识别引擎，所有图像均不上传云端",
+                    "Powered by on-device Apple Vision OCR; images never leave your Mac",
+                    in: lang
+                )
+            ) {
+                MagpieMenuPicker(
+                    L10n.tr("默认识别语言", "Recognition Language", in: lang),
+                    options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
+                    selection: Binding(
+                        get: { app.config.ocr.language },
+                        set: { newLang in
+                            app.updateConfig { $0.ocr.language = newLang }
+                            OCRWorkerClient.shared.scheduleBackgroundPrewarm(languagePreference: newLang)
+                        }
+                    ),
+                    minWidth: 132
+                )
+            }
+
+            MagpieRowDivider()
+
             MagpieSettingRow(title: L10n.tr("自动复制识别结果", "Auto-Copy Result", in: lang)) {
                 MagpieBooleanSwitch(
                     isOn: Binding(
@@ -1948,21 +1979,46 @@ private struct AboutSettingsPane: View {
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
     @ObservedObject var otaUpdater: OTAUpdateManager
-    @ObservedObject var updateState: SettingsUpdateState
     let onShowDingDingQR: () -> Void
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let repoURL = URL(string: "https://github.com/zzusec/isnip")!
-        let availableRelease = otaUpdater.availableRelease ?? updateState.latestRelease
+        let availableRelease = otaUpdater.phase.associatedRelease ?? otaUpdater.availableRelease
         let subText: String = {
-            if let rel = availableRelease {
-                return lang.isEnglish ? "v\(rel.version) available" : "发现新版本 v\(rel.version)"
+            switch otaUpdater.phase {
+            case .checking:
+                return L10n.tr("正在检查更新…", "Checking for updates…", in: lang)
+            case .downloading(_, let progress, _, let total):
+                if total > 0 {
+                    let pct = Int((progress * 100.0).rounded())
+                    return L10n.tr("正在下载更新（\(pct)%）…", "Downloading update (\(pct)%)…", in: lang)
+                }
+                return L10n.tr("正在下载更新…", "Downloading update…", in: lang)
+            case .verifying:
+                return L10n.tr("正在校验更新包…", "Verifying update…", in: lang)
+            case .installing:
+                return L10n.tr("正在安装更新…", "Installing update…", in: lang)
+            case .ready(let rel):
+                return L10n.tr("发现新版本 v\(rel.version)", "New version v\(rel.version) available", in: lang)
+            case .failed(_, let msg):
+                if let rel = availableRelease {
+                    return L10n.tr("发现新版本 v\(rel.version)（\(msg)）", "v\(rel.version) available (\(msg))", in: lang)
+                }
+                return L10n.tr("检查失败：\(msg)", "Update check failed: \(msg)", in: lang)
+            case .idle:
+                if let rel = availableRelease {
+                    return L10n.tr("发现新版本 v\(rel.version)", "New version v\(rel.version) available", in: lang)
+                }
+                switch otaUpdater.lastCheckOutcome {
+                case .upToDate:
+                    return L10n.tr("已是最新版本", "Up to date", in: lang)
+                case .failed(let msg):
+                    return L10n.tr("检查失败：\(msg)", "Update check failed: \(msg)", in: lang)
+                case .none:
+                    return ""
+                }
             }
-            if otaUpdater.phase.isBusy {
-                return lang.isEnglish ? "Checking for updates…" : "正在检查更新…"
-            }
-            return updateState.statusText(in: lang)
         }()
 
         MagpieCard {
@@ -1975,19 +2031,21 @@ private struct AboutSettingsPane: View {
                         .font(.system(size: 13, weight: .regular, design: .monospaced))
                         .foregroundStyle(p.inkMono)
 
-                    if let rel = availableRelease {
+                    if case .checking = otaUpdater.phase {
+                        MagpieTextAction(L10n.tr("检查中…", "Checking…", in: lang)) {}
+                            .disabled(true)
+                    } else if otaUpdater.phase.isBusy {
+                        MagpieTextAction(L10n.tr("查看进度", "View Progress", in: lang), prominent: true) {
+                            otaUpdater.checkManually()
+                        }
+                    } else if let rel = availableRelease {
                         MagpieTextAction(L10n.tr("更新至 v\(rel.version)", "Update to v\(rel.version)", in: lang), prominent: true) {
                             otaUpdater.presentAvailableUpdate()
                         }
                     } else {
-                        MagpieTextAction(
-                            updateState.isChecking || otaUpdater.phase.isBusy
-                                ? L10n.tr("检查中…", "Checking…", in: lang)
-                                : L10n.tr("检查更新", "Check for Updates", in: lang)
-                        ) {
+                        MagpieTextAction(L10n.tr("检查更新", "Check for Updates", in: lang)) {
                             otaUpdater.checkManually()
                         }
-                        .disabled(updateState.isChecking || otaUpdater.phase.isBusy)
                     }
                 }
             }
@@ -2036,11 +2094,12 @@ private struct SettingsSearchResultsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
+    @ObservedObject var otaUpdater: OTAUpdateManager
     let query: String
-    @ObservedObject var updateState: SettingsUpdateState
     @Binding var recordingSlot: String?
     let onSelectTab: (SettingsTab) -> Void
     let onShowDingDingQR: () -> Void
+    @State private var launchAtLogin = LaunchAtLoginManager.isEnabled
 
     private struct SearchEntry: Identifiable {
         let id: String
@@ -2052,24 +2111,53 @@ private struct SettingsSearchResultsPane: View {
         keywords.lowercased().contains(query.lowercased())
     }
 
+    private func syncLaunchAtLoginState() {
+        let actual = LaunchAtLoginManager.isEnabled
+        launchAtLogin = actual
+        if app.config.autoStart != actual {
+            app.updateConfig { $0.autoStart = actual }
+        }
+    }
+
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let saveDirURL = OutputService.defaultSaveDirectoryURL(for: app.config)
+        let genSub = SettingsTab.general.title(in: lang)
+        let capSub = SettingsTab.captureAndPin.title(in: lang)
+        let tbSub = SettingsTab.toolbar.title(in: lang)
+        let hkSub = SettingsTab.hotkeys.title(in: lang)
+        let edSub = SettingsTab.editor.title(in: lang)
+        let ocrSub = SettingsTab.ocr.title(in: lang)
+        let abSub = SettingsTab.about.title(in: lang)
+        let audioSupported = app.config.recording.format.supportsAudio
 
-        let allEntries: [SearchEntry] = [
+        let generalEntries: [SearchEntry] = [
             SearchEntry(id: "gen.autostart", keywords: "通用 general 开机自动启动 登录启动 launch at login autostart") {
-                AnyView(MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang), subtitle: genSub) {
                     MagpieBooleanSwitch(isOn: Binding(
-                        get: { app.config.autoStart },
+                        get: { launchAtLogin },
                         set: { val in
-                            _ = LaunchAtLoginManager.setEnabled(val)
-                            app.updateConfig { $0.autoStart = val }
+                            if LaunchAtLoginManager.setEnabled(val) {
+                                launchAtLogin = val
+                                app.updateConfig { $0.autoStart = val }
+                            } else {
+                                ToastHUD.show(
+                                    L10n.tr(
+                                        "无法更改登录项，请在系统设置 → 通用 → 登录项中检查",
+                                        "Unable to change Login Item. Please check System Settings → General → Login Items",
+                                        in: lang
+                                    ),
+                                    symbol: "exclamationmark.triangle.fill",
+                                    tint: .systemOrange,
+                                    duration: 3.0
+                                )
+                            }
                         }
                     ))
                 })
             },
             SearchEntry(id: "gen.lang", keywords: "通用 general 语言 英文 中文 language english chinese") {
-                AnyView(MagpieSettingRow(title: L10n.tr("语言", "Language", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("语言", "Language", in: lang), subtitle: genSub) {
                     MagpieSegmentedPicker(
                         options: AppLanguage.allCases.map { ($0, $0.title(in: lang)) },
                         selection: Binding(
@@ -2080,21 +2168,18 @@ private struct SettingsSearchResultsPane: View {
                 })
             },
             SearchEntry(id: "gen.theme", keywords: "通用 general 外观 主题 深色 浅色 跟随系统 appearance theme dark light") {
-                AnyView(MagpieSettingRow(title: L10n.tr("外观", "Appearance", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("外观", "Appearance", in: lang), subtitle: genSub) {
                     MagpieSegmentedPicker(
                         options: ThemeSetting.allCases.map { ($0, $0.title(in: lang)) },
                         selection: Binding(
                             get: { app.config.theme },
-                            set: { t in
-                                app.updateConfig { $0.theme = t }
-                                app.settingsController?.refreshTheme()
-                            }
+                            set: { t in app.updateConfig { $0.theme = t } }
                         )
                     )
                 })
             },
             SearchEntry(id: "gen.scale", keywords: "通用 general 工具栏缩放 大小 比例 toolbar scale 100% 125% 150%") {
-                AnyView(MagpieSettingRow(title: L10n.tr("工具栏缩放", "Toolbar Scale", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("工具栏缩放", "Toolbar Scale", in: lang), subtitle: genSub) {
                     MagpieSegmentedPicker(
                         options: UiScaleSetting.allCases.map { ($0, $0.title(in: lang)) },
                         selection: Binding(
@@ -2105,7 +2190,7 @@ private struct SettingsSearchResultsPane: View {
                 })
             },
             SearchEntry(id: "gen.esc", keywords: "通用 general 有标注时按两次 Esc 退出 取消 确认 cancel escape") {
-                AnyView(MagpieSettingRow(title: L10n.tr("有标注时按两次 Esc 退出", "Press Esc Twice to Cancel", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("有标注时按两次 Esc 退出", "Press Esc Twice to Cancel", in: lang), subtitle: genSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.confirmCancel },
                         set: { v in app.updateConfig { $0.confirmCancel = v } }
@@ -2113,7 +2198,7 @@ private struct SettingsSearchResultsPane: View {
                 })
             },
             SearchEntry(id: "gen.toast", keywords: "通用 general 操作完成提示 toast notification 已复制 已保存") {
-                AnyView(MagpieSettingRow(title: L10n.tr("操作完成提示", "Completion Toast", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("操作完成提示", "Completion Toast", in: lang), subtitle: genSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.showCompletionToast },
                         set: { v in app.updateConfig { $0.showCompletionToast = v } }
@@ -2121,17 +2206,20 @@ private struct SettingsSearchResultsPane: View {
                 })
             },
             SearchEntry(id: "gen.perm.screen", keywords: "通用 general 权限 屏幕录制 录屏 授权 screen recording permission") {
-                AnyView(MagpieSettingRow(title: L10n.tr("屏幕录制权限", "Screen Recording", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("屏幕录制权限", "Screen Recording", in: lang), subtitle: genSub) {
                     MagpieTextAction(L10n.tr("前往查看", "Open General", in: lang)) { onSelectTab(.general) }
                 })
             },
             SearchEntry(id: "gen.perm.ax", keywords: "通用 general 权限 辅助功能 授权 accessibility permission") {
-                AnyView(MagpieSettingRow(title: L10n.tr("辅助功能权限", "Accessibility", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("辅助功能权限", "Accessibility", in: lang), subtitle: genSub) {
                     MagpieTextAction(L10n.tr("前往查看", "Open General", in: lang)) { onSelectTab(.general) }
                 })
-            },
+            }
+        ]
+
+        let captureAndPinEntries: [SearchEntry] = [
             SearchEntry(id: "cap.compress", keywords: "截图 capture 智能无损压缩 pngquant oxipng png compression lossless") {
-                AnyView(MagpieSettingRow(title: L10n.tr("智能无损压缩", "Smart Lossless Compression", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("智能无损压缩", "Smart Lossless Compression", in: lang), subtitle: capSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.smartPngCompression },
                         set: { v in app.updateConfig { $0.smartPngCompression = v } }
@@ -2139,7 +2227,7 @@ private struct SettingsSearchResultsPane: View {
                 })
             },
             SearchEntry(id: "cap.quality", keywords: "截图 capture 压缩档位 视觉无损 均衡 高压缩 compression level quality") {
-                AnyView(MagpieSettingRow(title: L10n.tr("压缩档位", "Compression Level", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("压缩档位", "Compression Level", in: lang), subtitle: capSub) {
                     MagpieSegmentedPicker(
                         options: PngCompressionQualityPreset.allCases.map { ($0, $0.title(in: lang)) },
                         selection: Binding(
@@ -2147,22 +2235,32 @@ private struct SettingsSearchResultsPane: View {
                             set: { q in app.updateConfig { $0.pngCompressionQuality = q } }
                         )
                     )
+                    .disabled(!app.config.smartPngCompression)
                 })
             },
             SearchEntry(id: "cap.clipcompress", keywords: "截图 capture 压缩剪贴板图片 复制 clipboard compress") {
-                AnyView(MagpieSettingRow(title: L10n.tr("压缩剪贴板图片", "Compress Clipboard Images", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("压缩剪贴板图片", "Compress Clipboard Images", in: lang), subtitle: capSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.compressClipboardPng },
                         set: { v in app.updateConfig { $0.compressClipboardPng = v } }
                     ))
+                    .disabled(!app.config.smartPngCompression)
                 })
             },
             SearchEntry(id: "cap.savedir", keywords: "截图 capture 保存位置 目录 路径 下载 save location directory downloads") {
-                AnyView(MagpieSettingRow(title: L10n.tr("保存位置", "Save Location", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("保存位置", "Save Location", in: lang), subtitle: capSub) {
                     HStack(spacing: 6) {
                         Text(OutputService.displayPath(for: saveDirURL))
                             .font(.system(size: 12.5, design: .monospaced))
                             .foregroundStyle(p.inkMono)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 260, alignment: .trailing)
+                        MagpieCopyButton(value: saveDirURL.path)
+                        MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
+                            try? FileManager.default.createDirectory(at: saveDirURL, withIntermediateDirectories: true)
+                            NSWorkspace.shared.open(saveDirURL)
+                        }
                         MagpieTextAction(L10n.tr("更改…", "Change…", in: lang)) {
                             if let chosen = OutputService.chooseSaveDirectory(initial: saveDirURL) {
                                 app.updateConfig { $0.lastSaveDirectory = chosen.path }
@@ -2171,8 +2269,16 @@ private struct SettingsSearchResultsPane: View {
                     }
                 })
             },
-            SearchEntry(id: "cap.format", keywords: "截图 capture 默认格式 PNG JPEG WebP导出 default format") {
-                AnyView(MagpieSettingRow(title: L10n.tr("默认格式", "Default Format", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+            SearchEntry(id: "cap.asksave", keywords: "截图 capture 每次询问保存位置 另存为 弹窗 ask where to save each time dialog") {
+                AnyView(MagpieSettingRow(title: L10n.tr("每次询问保存位置", "Ask Where to Save Each Time", in: lang), subtitle: capSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.askBeforeSave },
+                        set: { v in app.updateConfig { $0.askBeforeSave = v } }
+                    ))
+                })
+            },
+            SearchEntry(id: "cap.format", keywords: "截图 capture 默认格式 PNG JPEG WebP 导出 default format") {
+                AnyView(MagpieSettingRow(title: L10n.tr("默认格式", "Default Format", in: lang), subtitle: capSub) {
                     MagpieSegmentedPicker(
                         options: ExportImageFormat.allCases.map { ($0, $0.displayName) },
                         selection: Binding(
@@ -2182,24 +2288,99 @@ private struct SettingsSearchResultsPane: View {
                     )
                 })
             },
-            SearchEntry(id: "cap.longshot", keywords: "截图 capture 页面长截图 自动翻页 翻页速度 高度上限 scrolling longshot auto-scroll") {
-                AnyView(MagpieSettingRow(title: L10n.tr("页面长截图自动翻页", "Auto-Scroll Longshot", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+            SearchEntry(id: "cap.namestyle", keywords: "截图 capture 文件命名 命名格式 日期时间 时间戳 仅日期 filename format name style datetime timestamp date") {
+                AnyView(MagpieSettingRow(title: L10n.tr("文件命名", "Filename Format", in: lang), subtitle: capSub) {
+                    MagpieSegmentedPicker(
+                        options: NameStyle.allCases.map { ($0, $0.title(in: lang)) },
+                        selection: Binding(
+                            get: { app.config.nameStyle },
+                            set: { s in app.updateConfig { $0.nameStyle = s } }
+                        )
+                    )
+                })
+            },
+            SearchEntry(id: "cap.winsnap", keywords: "截图 capture 窗口 窗体 自动识别窗口 吸附 snap to windows snap window") {
+                AnyView(MagpieSettingRow(title: L10n.tr("自动识别窗口", "Snap to Windows", in: lang), subtitle: capSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.windowSnap },
+                        set: { v in app.updateConfig { $0.windowSnap = v } }
+                    ))
+                })
+            },
+            SearchEntry(id: "cap.longshot", keywords: "截图 capture 页面长截图 自动翻页 滚动长截图 scrolling longshot auto-scroll") {
+                AnyView(MagpieSettingRow(title: L10n.tr("页面长截图自动翻页", "Auto-Scroll Longshot", in: lang), subtitle: capSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.longshotAutoScroll },
                         set: { v in app.updateConfig { $0.longshotAutoScroll = v } }
                     ))
                 })
             },
-            SearchEntry(id: "cap.pin", keywords: "截图 capture 贴图 边框 初始位置 数量上限 pin border") {
-                AnyView(MagpieSettingRow(title: L10n.tr("贴图显示边框", "Show Pin Border", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+            SearchEntry(id: "cap.lsspeed", keywords: "截图 capture 长截图翻页速度 翻页速度 滚动速度 慢 标准 快 longshot scroll speed") {
+                AnyView(MagpieSettingRow(title: L10n.tr("长截图翻页速度", "Longshot Scroll Speed", in: lang), subtitle: capSub) {
+                    MagpieSegmentedPicker(
+                        options: LongshotScrollSpeed.allCases.map { ($0, $0.title(in: lang)) },
+                        selection: Binding(
+                            get: { app.config.longshotScrollSpeed },
+                            set: { s in app.updateConfig { $0.longshotScrollSpeed = s } }
+                        )
+                    )
+                    .disabled(!app.config.longshotAutoScroll)
+                })
+            },
+            SearchEntry(id: "cap.lsmax", keywords: "截图 capture 长截图高度上限 高度上限 最大高度 像素 max longshot height px") {
+                AnyView(MagpieSettingRow(title: L10n.tr("长截图高度上限", "Max Longshot Height", in: lang), subtitle: capSub) {
+                    MagpieStepperPill(
+                        displayValue: "\(app.config.longshotMaxHeight) px",
+                        canDecrement: app.config.longshotMaxHeight > 5000,
+                        canIncrement: app.config.longshotMaxHeight < 60000,
+                        onDecrement: {
+                            app.updateConfig { $0.longshotMaxHeight = max(5000, $0.longshotMaxHeight - 5000) }
+                        },
+                        onIncrement: {
+                            app.updateConfig { $0.longshotMaxHeight = min(60000, $0.longshotMaxHeight + 5000) }
+                        }
+                    )
+                })
+            },
+            SearchEntry(id: "cap.pinpos", keywords: "截图 capture 贴图初始位置 初始位置 原位置 屏幕居中 initial pin position center original") {
+                AnyView(MagpieSettingRow(title: L10n.tr("贴图初始位置", "Initial Pin Position", in: lang), subtitle: capSub) {
+                    MagpieSegmentedPicker(
+                        options: PinPosition.allCases.map { ($0, $0.title(in: lang)) },
+                        selection: Binding(
+                            get: { app.config.pinPosition },
+                            set: { pos in app.updateConfig { $0.pinPosition = pos } }
+                        )
+                    )
+                })
+            },
+            SearchEntry(id: "cap.pin", keywords: "截图 capture 贴图显示边框 贴图边框 show pin border") {
+                AnyView(MagpieSettingRow(title: L10n.tr("贴图显示边框", "Show Pin Border", in: lang), subtitle: capSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.pinBorder },
                         set: { b in app.updateConfig { $0.pinBorder = b } }
                     ))
                 })
             },
-            SearchEntry(id: "cap.record.fmt", keywords: "屏幕录像 录屏 视频 MP4 MOV HEVC GIF 帧率 30 60 画质 透明圆角 screen recording video format fps alpha") {
-                AnyView(MagpieSettingRow(title: L10n.tr("录屏默认格式", "Recording Format", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+            SearchEntry(id: "cap.pinmax", keywords: "截图 capture 贴图数量上限 数量上限 最大贴图数 max active pins count") {
+                AnyView(MagpieSettingRow(title: L10n.tr("贴图数量上限", "Max Active Pins", in: lang), subtitle: capSub) {
+                    MagpieStepperPill(
+                        displayValue: lang.isEnglish ? "\(app.config.pinMaxCount) pins" : "\(app.config.pinMaxCount) 张",
+                        canDecrement: app.config.pinMaxCount > 5,
+                        canIncrement: app.config.pinMaxCount < 50,
+                        onDecrement: {
+                            app.updateConfig { $0.pinMaxCount = max(5, $0.pinMaxCount - 5) }
+                        },
+                        onIncrement: {
+                            app.updateConfig { $0.pinMaxCount = min(50, $0.pinMaxCount + 5) }
+                        }
+                    )
+                })
+            }
+        ]
+
+        let recordingEntries: [SearchEntry] = [
+            SearchEntry(id: "cap.record.fmt", keywords: "屏幕录像 录屏 视频 录屏默认格式 MP4 MOV HEVC GIF 透明圆角 screen recording format video alpha") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录屏默认格式", "Recording Format", in: lang), subtitle: capSub) {
                     MagpieSegmentedPicker(
                         options: RecordingFormat.allCases.map { ($0, $0.displayName) },
                         selection: Binding(
@@ -2209,83 +2390,238 @@ private struct SettingsSearchResultsPane: View {
                     )
                 })
             },
-            SearchEntry(id: "cap.record.audio", keywords: "屏幕录像 录屏 系统声音 麦克风 音频 声音 光标 点击高亮 倒计时 system audio microphone cursor click highlight countdown") {
-                AnyView(MagpieSettingRow(title: L10n.tr("录制系统声音", "Record System Audio", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
+            SearchEntry(id: "cap.record.fps", keywords: "屏幕录像 录屏 录屏帧率 帧率 30 60 FPS frame rate") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录屏帧率", "Frame Rate", in: lang), subtitle: capSub) {
+                    MagpieSegmentedPicker(
+                        options: RecordingFrameRate.allCases.map { ($0, $0.title) },
+                        selection: Binding(
+                            get: { app.config.recording.frameRate },
+                            set: { fps in app.updateConfig { $0.recording.frameRate = fps } }
+                        )
+                    )
+                    .disabled(!audioSupported)
+                })
+            },
+            SearchEntry(id: "cap.record.quality", keywords: "屏幕录像 录屏 录屏画质 画质 视频质量 标准 高画质 video quality standard high") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录屏画质", "Video Quality", in: lang), subtitle: capSub) {
+                    MagpieSegmentedPicker(
+                        options: RecordingQuality.allCases.map { ($0, $0.title(in: lang)) },
+                        selection: Binding(
+                            get: { app.config.recording.quality },
+                            set: { q in app.updateConfig { $0.recording.quality = q } }
+                        )
+                    )
+                    .disabled(!audioSupported)
+                })
+            },
+            SearchEntry(id: "cap.record.sysaudio", keywords: "屏幕录像 录屏 录制系统声音 系统音频 桌面声音 内录 record system audio") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录制系统声音", "Record System Audio", in: lang), subtitle: capSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.recording.captureSystemAudio },
                         set: { v in app.updateConfig { $0.recording.captureSystemAudio = v } }
                     ))
+                    .disabled(!audioSupported)
                 })
             },
+            SearchEntry(id: "cap.record.mic", keywords: "屏幕录像 录屏 录制麦克风 麦克风 话筒 语音 音频 record microphone mic") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录制麦克风", "Record Microphone", in: lang), subtitle: capSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.recording.captureMicrophone },
+                        set: { v in app.updateConfig { $0.recording.captureMicrophone = v } }
+                    ))
+                    .disabled(!audioSupported)
+                })
+            },
+            SearchEntry(id: "cap.record.cursor", keywords: "屏幕录像 录屏 录屏显示鼠标光标 鼠标 光标 指针 show mouse cursor") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录屏显示鼠标光标", "Show Mouse Cursor", in: lang), subtitle: capSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.recording.showCursor },
+                        set: { v in app.updateConfig { $0.recording.showCursor = v } }
+                    ))
+                })
+            },
+            SearchEntry(id: "cap.record.clicks", keywords: "屏幕录像 录屏 高亮鼠标点击 点击高亮 点击波纹 highlight mouse clicks ripple") {
+                AnyView(MagpieSettingRow(title: L10n.tr("高亮鼠标点击", "Highlight Mouse Clicks", in: lang), subtitle: capSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.recording.highlightClicks },
+                        set: { v in app.updateConfig { $0.recording.highlightClicks = v } }
+                    ))
+                })
+            },
+            SearchEntry(id: "cap.record.countdown", keywords: "屏幕录像 录屏 开录前倒计时 倒计时 3秒 start countdown 3s") {
+                AnyView(MagpieSettingRow(title: L10n.tr("开录前倒计时", "Start Countdown", in: lang), subtitle: capSub) {
+                    MagpieSegmentedPicker(
+                        options: RecordingCountdown.allCases.map { ($0, $0.title(in: lang)) },
+                        selection: Binding(
+                            get: { app.config.recording.countdown },
+                            set: { c in app.updateConfig { $0.recording.countdown = c } }
+                        )
+                    )
+                })
+            },
+            SearchEntry(id: "cap.record.clipboard", keywords: "屏幕录像 录屏 录屏完成后复制文件到剪贴板 复制视频 剪贴板 copy recording to clipboard") {
+                AnyView(MagpieSettingRow(title: L10n.tr("录屏完成后复制文件到剪贴板", "Copy Recording to Clipboard", in: lang), subtitle: capSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.recording.copyFileToClipboard },
+                        set: { v in app.updateConfig { $0.recording.copyFileToClipboard = v } }
+                    ))
+                })
+            }
+        ]
+
+        let toolbarAndHotkeyEntries: [SearchEntry] = [
             SearchEntry(id: "tb.slots", keywords: "工具栏 toolbar 槽位 隐藏 显示 按钮 矩形 箭头 模糊 聚光灯 items") {
-                AnyView(MagpieSettingRow(title: L10n.tr("悬浮工具栏槽位", "Floating Toolbar Items", in: lang), subtitle: SettingsTab.toolbar.title(in: lang)) {
+                AnyView(MagpieSettingRow(title: L10n.tr("悬浮工具栏槽位", "Floating Toolbar Items", in: lang), subtitle: tbSub) {
                     MagpieTextAction(L10n.tr("打开工具栏设置", "Open Toolbar", in: lang), prominent: true) { onSelectTab(.toolbar) }
                 })
             },
-            SearchEntry(id: "hk.shot", keywords: "快捷键 shortcuts 热键 开始截图 ^A ⌃A screenshot hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.screenshot", binding: app.config.hotkeys.screenshot, recordingSlot: $recordingSlot) { b in
+            SearchEntry(id: "hk.shot", keywords: "快捷键 shortcuts 热键 开始截图 ^A ⌃A screenshot capture area hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), subtitle: hkSub, slotID: "s.global.screenshot", binding: app.config.hotkeys.screenshot, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.screenshot = b }
                 })
             },
-            SearchEntry(id: "hk.win", keywords: "快捷键 shortcuts 热键 窗体截图 ^S ⌃S window hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.window", binding: app.config.hotkeys.windowCapture, recordingSlot: $recordingSlot) { b in
+            SearchEntry(id: "hk.win", keywords: "快捷键 shortcuts 热键 独立窗体截图 窗体截图 窗口截图 ^S ⌃S capture window hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), subtitle: hkSub, slotID: "s.global.window", binding: app.config.hotkeys.windowCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.windowCapture = b }
                 })
             },
-            SearchEntry(id: "hk.ls", keywords: "快捷键 shortcuts 热键 页面长截图 ^D ⌃D longshot hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ls", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot) { b in
+            SearchEntry(id: "hk.ls", keywords: "快捷键 shortcuts 热键 页面长截图 滚动截图 ^D ⌃D scrolling capture longshot hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), subtitle: hkSub, slotID: "s.global.ls", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.longshotCapture = b }
                 })
             },
             SearchEntry(id: "hk.rec", keywords: "快捷键 shortcuts 热键 屏幕录像 录屏 ^V ⌃V V record screen video hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.rec", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), subtitle: hkSub, slotID: "s.global.rec", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.recordCapture = b }
                 })
             },
             SearchEntry(id: "hk.winrec", keywords: "快捷键 shortcuts 热键 独立窗体录像 窗体录像 窗口录像 record window video hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("独立窗体录像", "Record Window", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.winrec", binding: app.config.hotkeys.windowRecordCapture, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("独立窗体录像", "Record Window", in: lang), subtitle: hkSub, slotID: "s.global.winrec", binding: app.config.hotkeys.windowRecordCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.windowRecordCapture = b }
                 })
             },
-            SearchEntry(id: "hk.ocr", keywords: "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ocr", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot) { b in
+            SearchEntry(id: "hk.ocr", keywords: "快捷键 shortcuts 热键 截图识字 ^F ⌃F capture ocr hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), subtitle: hkSub, slotID: "s.global.ocr", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.ocrCapture = b }
                 })
             },
-            SearchEntry(id: "hk.trans", keywords: "快捷键 shortcuts 热键 划词翻译 截图翻译 translate selection Option D S") {
-                AnyView(HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.trans", binding: app.config.hotkeys.translateSelection, recordingSlot: $recordingSlot) { b in
+            SearchEntry(id: "hk.trans.sel", keywords: "快捷键 shortcuts 热键 划词翻译 选中翻译 translate selection Option D ⌥D") {
+                AnyView(HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), subtitle: hkSub, slotID: "s.global.trans.sel", binding: app.config.hotkeys.translateSelection, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
                     app.updateConfig { $0.hotkeys.translateSelection = b }
                 })
             },
-            SearchEntry(id: "ed.style", keywords: "标注 annotation 线宽 模糊强度 字号 填充 调色板 颜色 stroke blur font color") {
-                AnyView(MagpieSettingRow(title: L10n.tr("标注默认样式与颜色", "Annotation Style & Colors", in: lang), subtitle: SettingsTab.editor.title(in: lang)) {
+            SearchEntry(id: "hk.trans.cap", keywords: "快捷键 shortcuts 热键 截图翻译 Capture & Translate Option S ⌥S translate capture") {
+                AnyView(HotkeyRow(title: L10n.tr("截图翻译", "Capture & Translate", in: lang), subtitle: hkSub, slotID: "s.global.trans.cap", binding: app.config.hotkeys.translateCapture, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
+                    app.updateConfig { $0.hotkeys.translateCapture = b }
+                })
+            },
+            SearchEntry(id: "hk.pin", keywords: "快捷键 shortcuts 热键 剪贴板贴图 贴图 Pin from Clipboard F3 pin hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("剪贴板贴图", "Pin from Clipboard", in: lang), subtitle: hkSub, slotID: "s.global.pin", binding: app.config.hotkeys.pin, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
+                    app.updateConfig { $0.hotkeys.pin = b }
+                })
+            },
+            SearchEntry(id: "hk.pinborder", keywords: "快捷键 shortcuts 热键 切换贴图边框 贴图边框 Toggle Pin Borders ^F3 ⌃F3") {
+                AnyView(HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), subtitle: hkSub, slotID: "s.global.pinborder", binding: app.config.hotkeys.pinBorderToggle, recordingSlot: $recordingSlot, hotkeyManager: app.hotkeyManager) { b in
+                    app.updateConfig { $0.hotkeys.pinBorderToggle = b }
+                })
+            }
+        ]
+
+        let editorOcrAndAboutEntries: [SearchEntry] = [
+            SearchEntry(id: "ed.style", keywords: "标注 annotation 线宽 模糊强度 字号 实心填充 调色板 颜色 stroke blur font solid fill color") {
+                AnyView(MagpieSettingRow(title: L10n.tr("标注默认样式与颜色", "Annotation Style & Colors", in: lang), subtitle: edSub) {
                     MagpieTextAction(L10n.tr("打开标注设置", "Open Annotation", in: lang), prominent: true) { onSelectTab(.editor) }
                 })
             },
-            SearchEntry(id: "ocr.qr", keywords: "OCR 与翻译 二维码 条码 自动复制 合并换行 qr barcode") {
-                AnyView(MagpieSettingRow(title: L10n.tr("识别二维码与条码", "Detect QR & Barcodes", in: lang), subtitle: SettingsTab.ocr.title(in: lang)) {
+            SearchEntry(id: "ocr.lang", keywords: "OCR 与翻译 默认识别语言 识别语种 识别语言 中文 英文 日语 韩语 recognition language vision") {
+                AnyView(MagpieSettingRow(title: L10n.tr("默认识别语言", "Recognition Language", in: lang), subtitle: ocrSub) {
+                    MagpieMenuPicker(
+                        L10n.tr("默认识别语言", "Recognition Language", in: lang),
+                        options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
+                        selection: Binding(
+                            get: { app.config.ocr.language },
+                            set: { newLang in
+                                app.updateConfig { $0.ocr.language = newLang }
+                                OCRWorkerClient.shared.scheduleBackgroundPrewarm(languagePreference: newLang)
+                            }
+                        ),
+                        minWidth: 132
+                    )
+                })
+            },
+            SearchEntry(id: "ocr.autocopy", keywords: "OCR 与翻译 自动复制识别结果 自动复制 识字复制 auto-copy result") {
+                AnyView(MagpieSettingRow(title: L10n.tr("自动复制识别结果", "Auto-Copy Result", in: lang), subtitle: ocrSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.ocr.autoCopy },
+                        set: { ac in app.updateConfig { $0.ocr.autoCopy = ac } }
+                    ))
+                })
+            },
+            SearchEntry(id: "ocr.merge", keywords: "OCR 与翻译 合并段落换行 合并换行 段落 merge line breaks") {
+                AnyView(MagpieSettingRow(title: L10n.tr("合并段落换行", "Merge Line Breaks", in: lang), subtitle: ocrSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.ocr.mergeLineBreaks },
+                        set: { mb in app.updateConfig { $0.ocr.mergeLineBreaks = mb } }
+                    ))
+                })
+            },
+            SearchEntry(id: "ocr.qr", keywords: "OCR 与翻译 识别二维码与条码 二维码 条码 扫码 detect qr barcodes") {
+                AnyView(MagpieSettingRow(title: L10n.tr("识别二维码与条码", "Detect QR & Barcodes", in: lang), subtitle: ocrSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.ocr.detectBarcodes },
                         set: { db in app.updateConfig { $0.ocr.detectBarcodes = db } }
                     ))
                 })
             },
-            SearchEntry(id: "ocr.selbtn", keywords: "OCR 与翻译 划词后显示翻译按钮 目标语言 翻译 floating translate button") {
-                AnyView(MagpieSettingRow(title: L10n.tr("划词后显示翻译按钮", "Show Floating Translate Button", in: lang), subtitle: SettingsTab.ocr.title(in: lang)) {
+            SearchEntry(id: "ocr.targetlang", keywords: "OCR 与翻译 翻译目标语言 目标语言 翻译语种 target language translation") {
+                AnyView(MagpieSettingRow(title: L10n.tr("翻译目标语言", "Target Language", in: lang), subtitle: ocrSub) {
+                    MagpieMenuPicker(
+                        L10n.tr("目标语言", "Target Language", in: lang),
+                        options: TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
+                        selection: Binding(
+                            get: { app.config.translation.targetLanguage },
+                            set: { language in app.updateConfig { $0.translation.targetLanguage = language } }
+                        ),
+                        minWidth: 132
+                    )
+                })
+            },
+            SearchEntry(id: "ocr.selbtn", keywords: "OCR 与翻译 划词后显示翻译按钮 悬浮翻译按钮 取词 show floating translate button") {
+                AnyView(MagpieSettingRow(title: L10n.tr("划词后显示翻译按钮", "Show Floating Translate Button", in: lang), subtitle: ocrSub) {
                     MagpieBooleanSwitch(isOn: Binding(
                         get: { app.config.translation.showSelectionButton },
                         set: { enabled in app.updateConfig { $0.translation.showSelectionButton = enabled } }
                     ))
                 })
             },
-            SearchEntry(id: "ab.ver", keywords: "关于 about 版本 更新 检查更新 自动更新 version update") {
-                AnyView(MagpieSettingRow(title: L10n.tr("版本", "Version", in: lang), subtitle: SettingsTab.about.title(in: lang)) {
+            SearchEntry(id: "ab.ver", keywords: "关于 about 版本 更新 检查更新 version check for updates") {
+                let rel = otaUpdater.phase.associatedRelease ?? otaUpdater.availableRelease
+                return AnyView(MagpieSettingRow(title: L10n.tr("版本", "Version", in: lang), subtitle: abSub) {
                     HStack(spacing: 12) {
                         Text(UpdateChecker.currentVersion)
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(p.inkMono)
-                        MagpieTextAction(L10n.tr("检查更新", "Check for Updates", in: lang)) { app.otaUpdater.checkManually() }
+                        if case .checking = otaUpdater.phase {
+                            MagpieTextAction(L10n.tr("检查中…", "Checking…", in: lang)) {}
+                                .disabled(true)
+                        } else if let rel, !otaUpdater.phase.isBusy {
+                            MagpieTextAction(L10n.tr("更新至 v\(rel.version)", "Update to v\(rel.version)", in: lang), prominent: true) {
+                                otaUpdater.presentAvailableUpdate()
+                            }
+                        } else {
+                            MagpieTextAction(L10n.tr("检查更新", "Check for Updates", in: lang)) {
+                                otaUpdater.checkManually()
+                            }
+                        }
                     }
+                })
+            },
+            SearchEntry(id: "ab.autoupdate", keywords: "关于 about 自动更新检查 自动检查更新 OTA 升级 automatic update check") {
+                AnyView(MagpieSettingRow(title: L10n.tr("自动更新检查", "Automatic Update Check", in: lang), subtitle: abSub) {
+                    MagpieBooleanSwitch(isOn: Binding(
+                        get: { app.config.autoCheckUpdate },
+                        set: { v in app.updateConfig { $0.autoCheckUpdate = v } }
+                    ))
                 })
             },
             SearchEntry(id: "ab.dingding", keywords: "关于 about 服务支持 叮叮提醒 微信小程序 提供服务 二维码 小程序码 dingding wechat mini program service provider qrcode yinso") {
@@ -2293,6 +2629,11 @@ private struct SettingsSearchResultsPane: View {
             }
         ]
 
+        let allEntries = generalEntries
+            + captureAndPinEntries
+            + recordingEntries
+            + toolbarAndHotkeyEntries
+            + editorOcrAndAboutEntries
         let matched = allEntries.filter { matches($0.keywords) }
 
         MagpieCard {
@@ -2319,6 +2660,12 @@ private struct SettingsSearchResultsPane: View {
                     item.render()
                 }
             }
+        }
+        .onAppear {
+            syncLaunchAtLoginState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            syncLaunchAtLoginState()
         }
     }
 }

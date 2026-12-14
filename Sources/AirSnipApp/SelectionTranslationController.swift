@@ -123,30 +123,114 @@ enum SelectedTextService {
 }
 
 @MainActor
-final class SelectionTranslationController {
-    var onTranslate: ((String, NSPoint) -> Void)?
-    var canShowButton: (() -> Bool)?
-    private var monitor: Any?
+public final class SelectionTranslationController {
+    public var onTranslate: ((String, NSPoint) -> Void)?
+    public var canShowButton: (() -> Bool)?
+
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var selectionTask: Task<Void, Never>?
     private var mouseDownPoint: NSPoint?
     private var panel: NSPanel?
     private var selectedText = ""
     private var selectedProcessID: pid_t?
+    private var currentTheme: ThemeSetting = .follow
+    private var hasExplicitTheme = false
+
+    public init() {}
 
     deinit {
         selectionTask?.cancel()
-        if let monitor { NSEvent.removeMonitor(monitor) }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        let nc = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            nc.removeObserver(observer)
+        }
     }
 
-    func setEnabled(_ enabled: Bool) {
+    public func setEnabled(_ enabled: Bool) {
         selectionTask?.cancel()
         selectionTask = nil
+        mouseDownPoint = nil
         clearTransientSelection(releasePanel: !enabled)
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
+        removeMonitorsAndObservers()
         guard enabled else { return }
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown, .scrollWheel]) { [weak self] event in
+
+        let globalMask: NSEvent.EventTypeMask = [
+            .leftMouseDown,
+            .leftMouseUp,
+            .rightMouseDown,
+            .otherMouseDown,
+            .keyDown,
+            .scrollWheel
+        ]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: globalMask) { [weak self] event in
             MainActor.assumeIsolated { self?.handleMouse(event) }
+        }
+
+        let localMask: NSEvent.EventTypeMask = [
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+            .keyDown
+        ]
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: localMask) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let pillPanel = self.panel, event.window === pillPanel, event.type != .keyDown {
+                    return
+                }
+                self.selectionTask?.cancel()
+                self.mouseDownPoint = nil
+                self.clearTransientSelection()
+            }
+            return event
+        }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        let activateObs = nc.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.selectionTask?.cancel()
+                self.clearTransientSelection()
+            }
+        }
+        let spaceObs = nc.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.selectionTask?.cancel()
+                self.mouseDownPoint = nil
+                self.clearTransientSelection()
+            }
+        }
+        workspaceObservers = [activateObs, spaceObs]
+    }
+
+    private func removeMonitorsAndObservers() {
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            self.globalMonitor = nil
+        }
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+        if !workspaceObservers.isEmpty {
+            let nc = NSWorkspace.shared.notificationCenter
+            for observer in workspaceObservers {
+                nc.removeObserver(observer)
+            }
+            workspaceObservers.removeAll()
         }
     }
 
@@ -200,8 +284,30 @@ final class SelectionTranslationController {
         }
     }
 
-    func refreshLanguage() {
+    public func refreshLanguage() {
         clearTransientSelection(releasePanel: true)
+    }
+
+    public func refreshTheme(_ theme: ThemeSetting) {
+        currentTheme = theme
+        hasExplicitTheme = true
+        if let panel {
+            applyTheme(theme, to: panel)
+        }
+    }
+
+    private func applyTheme(_ theme: ThemeSetting, to window: NSWindow) {
+        let resolvedAppearance: NSAppearance?
+        switch theme {
+        case .follow:
+            resolvedAppearance = hasExplicitTheme ? nil : ToastHUD.preferredAppearance
+        case .light:
+            resolvedAppearance = NSAppearance(named: .aqua)
+        case .dark:
+            resolvedAppearance = NSAppearance(named: .darkAqua)
+        }
+        window.appearance = resolvedAppearance
+        window.contentView?.appearance = resolvedAppearance
     }
 
     private func showButton(near point: NSPoint) {
@@ -227,6 +333,9 @@ final class SelectionTranslationController {
             }
             bubble.contentView = NSHostingView(rootView: root)
             panel = bubble
+        }
+        if let panel {
+            applyTheme(currentTheme, to: panel)
         }
         panel?.setFrame(frame, display: true)
         panel?.orderFrontRegardless()

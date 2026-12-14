@@ -197,6 +197,30 @@ public final class StereoAudioRingMixer: @unchecked Sendable {
         }
     }
 
+    /// Drains buffered system audio directly when microphone delivery stalls or disconnects in mixed mode.
+    public func drainBufferedSystemAudio(maxFrames: Int? = nil, systemGain: Float = 0.92) -> [Float] {
+        lock.lock()
+        let count = maxFrames.map { min(max(0, $0), availableFrames) } ?? availableFrames
+        guard count > 0 else {
+            lock.unlock()
+            return []
+        }
+        var out = [Float](repeating: 0, count: count * 2)
+        var rIdx = readFrameIndex
+        for i in 0..<count {
+            let src = rIdx * 2
+            let dst = i * 2
+            out[dst] = Self.softLimit(ring[src] * systemGain)
+            out[dst + 1] = Self.softLimit(ring[src + 1] * systemGain)
+            rIdx += 1
+            if rIdx == capacityFrames { rIdx = 0 }
+        }
+        readFrameIndex = rIdx
+        availableFrames -= count
+        lock.unlock()
+        return out
+    }
+
     @inline(__always)
     public static func softLimit(_ x: Float) -> Float {
         if !x.isFinite { return 0 }
@@ -208,7 +232,7 @@ public final class StereoAudioRingMixer: @unchecked Sendable {
         return x >= 0 ? min(1.0, compressed) : max(-1.0, -compressed)
     }
 
-    /// Converts an arbitrary LPCM `CMSampleBuffer` (planar/interleaved `Float32` or `Int16`, 1+ channels)
+    /// Converts an arbitrary LPCM `CMSampleBuffer` (planar/interleaved `Float32`/`Float64` or `Int16`/`Int24`/`Int32`, LE/BE, 1+ channels)
     /// into 48 kHz interleaved stereo `[Float]`.
     public static func extractInterleavedStereo48k(from sampleBuffer: CMSampleBuffer) -> [Float]? {
         let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
@@ -223,9 +247,14 @@ public final class StereoAudioRingMixer: @unchecked Sendable {
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let isAlignedHigh = (asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0
         let channels = max(1, Int(asbd.mChannelsPerFrame))
         let bits = Int(asbd.mBitsPerChannel)
-        guard (isFloat && bits == 32) || (isSignedInt && bits == 16) else { return nil }
+        guard (isFloat && (bits == 32 || bits == 64))
+            || (isSignedInt && (bits == 16 || bits == 24 || bits == 32)) else {
+            return nil
+        }
 
         var blockBuffer: CMBlockBuffer?
         let maxBuffers = isNonInterleaved ? channels : 1
@@ -252,47 +281,86 @@ public final class StereoAudioRingMixer: @unchecked Sendable {
         let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
         guard !abl.isEmpty else { return nil }
 
+        let defaultSampleBytes = max(1, (bits + 7) / 8)
+        let frameStrideBytes: Int = {
+            if asbd.mBytesPerFrame > 0 {
+                return Int(asbd.mBytesPerFrame)
+            }
+            return isNonInterleaved ? defaultSampleBytes : (defaultSampleBytes * channels)
+        }()
+        let sampleStrideBytes = isNonInterleaved ? frameStrideBytes : max(defaultSampleBytes, frameStrideBytes / channels)
+
+        func decodeSample(at base: UnsafeRawPointer) -> Float {
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            if isFloat {
+                if bits == 32 {
+                    let u: UInt32 = isBigEndian
+                        ? ((UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3]))
+                        : ((UInt32(bytes[3]) << 24) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[1]) << 8) | UInt32(bytes[0]))
+                    let f = Float(bitPattern: u)
+                    return f.isFinite ? f : 0
+                } else {
+                    var u: UInt64 = 0
+                    if isBigEndian {
+                        for k in 0..<8 { u = (u << 8) | UInt64(bytes[k]) }
+                    } else {
+                        for k in (0..<8).reversed() { u = (u << 8) | UInt64(bytes[k]) }
+                    }
+                    let d = Double(bitPattern: u)
+                    return d.isFinite ? Float(d) : 0
+                }
+            }
+            if bits == 16 {
+                let u: UInt16 = isBigEndian
+                    ? ((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+                    : ((UInt16(bytes[1]) << 8) | UInt16(bytes[0]))
+                return Float(Int16(bitPattern: u)) / 32768.0
+            }
+            if bits == 24 {
+                if sampleStrideBytes >= 4 {
+                    let u: UInt32 = isBigEndian
+                        ? ((UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3]))
+                        : ((UInt32(bytes[3]) << 24) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[1]) << 8) | UInt32(bytes[0]))
+                    let s32: Int32 = isAlignedHigh ? Int32(bitPattern: u) : (Int32(bitPattern: u << 8))
+                    return Float(s32) / 2147483648.0
+                } else {
+                    let b0 = UInt32(bytes[0])
+                    let b1 = UInt32(bytes[1])
+                    let b2 = UInt32(bytes[2])
+                    let u24 = isBigEndian ? ((b0 << 16) | (b1 << 8) | b2) : ((b2 << 16) | (b1 << 8) | b0)
+                    let signed32 = Int32(bitPattern: u24 << 8) >> 8
+                    return Float(signed32) / 8388608.0
+                }
+            }
+            // 32-bit signed integer
+            let u: UInt32 = isBigEndian
+                ? ((UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3]))
+                : ((UInt32(bytes[3]) << 24) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[1]) << 8) | UInt32(bytes[0]))
+            return Float(Int32(bitPattern: u)) / 2147483648.0
+        }
+
         var rawStereo = [Float](repeating: 0, count: numFrames * 2)
         if isNonInterleaved {
             guard let leftData = abl[0].mData else { return nil }
             let rightData = (abl.count > 1 && abl[1].mData != nil) ? abl[1].mData! : leftData
-            if isFloat {
-                let lPtr = leftData.assumingMemoryBound(to: Float.self)
-                let rPtr = rightData.assumingMemoryBound(to: Float.self)
-                for i in 0..<numFrames {
-                    rawStereo[i * 2] = lPtr[i]
-                    rawStereo[i * 2 + 1] = rPtr[i]
-                }
-            } else {
-                let lPtr = leftData.assumingMemoryBound(to: Int16.self)
-                let rPtr = rightData.assumingMemoryBound(to: Int16.self)
-                let scale: Float = 1.0 / 32768.0
-                for i in 0..<numFrames {
-                    rawStereo[i * 2] = Float(lPtr[i]) * scale
-                    rawStereo[i * 2 + 1] = Float(rPtr[i]) * scale
-                }
+            let leftAvail = Int(abl[0].mDataByteSize)
+            let rightAvail = (abl.count > 1 && abl[1].mData != nil) ? Int(abl[1].mDataByteSize) : leftAvail
+            guard leftAvail >= numFrames * frameStrideBytes, rightAvail >= numFrames * frameStrideBytes else { return nil }
+            let lBase = UnsafeRawPointer(leftData)
+            let rBase = UnsafeRawPointer(rightData)
+            for i in 0..<numFrames {
+                rawStereo[i * 2] = decodeSample(at: lBase.advanced(by: i * frameStrideBytes))
+                rawStereo[i * 2 + 1] = decodeSample(at: rBase.advanced(by: i * frameStrideBytes))
             }
         } else {
-            guard let data = abl[0].mData else { return nil }
-            if isFloat {
-                let ptr = data.assumingMemoryBound(to: Float.self)
-                for i in 0..<numFrames {
-                    let base = i * channels
-                    let l = ptr[base]
-                    let r = channels > 1 ? ptr[base + 1] : l
-                    rawStereo[i * 2] = l
-                    rawStereo[i * 2 + 1] = r
-                }
-            } else {
-                let ptr = data.assumingMemoryBound(to: Int16.self)
-                let scale: Float = 1.0 / 32768.0
-                for i in 0..<numFrames {
-                    let base = i * channels
-                    let l = Float(ptr[base]) * scale
-                    let r = channels > 1 ? Float(ptr[base + 1]) * scale : l
-                    rawStereo[i * 2] = l
-                    rawStereo[i * 2 + 1] = r
-                }
+            guard let data = abl[0].mData, Int(abl[0].mDataByteSize) >= numFrames * frameStrideBytes else { return nil }
+            let base = UnsafeRawPointer(data)
+            for i in 0..<numFrames {
+                let framePtr = base.advanced(by: i * frameStrideBytes)
+                let l = decodeSample(at: framePtr)
+                let r = channels > 1 ? decodeSample(at: framePtr.advanced(by: sampleStrideBytes)) : l
+                rawStereo[i * 2] = l
+                rawStereo[i * 2 + 1] = r
             }
         }
 
@@ -416,10 +484,23 @@ public enum AnimatedGIFEncoder {
             at: destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        var expandedFrames: [(image: CGImage, delay: Double)] = []
+        expandedFrames.reserveCapacity(frames.count)
+        for frame in frames {
+            var remaining = max(0.02, min(60.0, frame.delaySeconds.isFinite ? frame.delaySeconds : 0.05))
+            while remaining > 5.0 {
+                expandedFrames.append((frame.image, 5.0))
+                remaining -= 5.0
+            }
+            if remaining >= 0.02 || expandedFrames.isEmpty {
+                expandedFrames.append((frame.image, max(0.02, remaining)))
+            }
+        }
+
         guard let dest = CGImageDestinationCreateWithURL(
             destinationURL as CFURL,
             UTType.gif.identifier as CFString,
-            frames.count,
+            expandedFrames.count,
             nil
         ) else {
             throw ScreenRecordingError.gifConversionFailed("CGImageDestinationCreateWithURL failed")
@@ -432,15 +513,14 @@ public enum AnimatedGIFEncoder {
         ]
         CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
 
-        for frame in frames {
-            let clampedDelay = max(0.02, min(5.0, frame.delaySeconds))
+        for item in expandedFrames {
             let frameProps: [CFString: Any] = [
                 kCGImagePropertyGIFDictionary: [
-                    kCGImagePropertyGIFDelayTime: clampedDelay,
-                    kCGImagePropertyGIFUnclampedDelayTime: clampedDelay
+                    kCGImagePropertyGIFDelayTime: item.delay,
+                    kCGImagePropertyGIFUnclampedDelayTime: item.delay
                 ]
             ]
-            CGImageDestinationAddImage(dest, frame.image, frameProps as CFDictionary)
+            CGImageDestinationAddImage(dest, item.image, frameProps as CFDictionary)
         }
 
         guard CGImageDestinationFinalize(dest) else {
@@ -536,7 +616,7 @@ public enum AnimatedGIFEncoder {
             if i + 1 < sampled.count {
                 delay = max(0.03, sampled[i + 1].pts - sampled[i].pts)
             } else {
-                delay = max(0.05, min(1.0, max(minStepSec, durationSec - sampled[i].pts)))
+                delay = max(0.05, min(30.0, max(minStepSec, durationSec - sampled[i].pts)))
             }
             frames.append(Frame(image: sampled[i].image, delaySeconds: delay))
         }

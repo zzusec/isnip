@@ -39,6 +39,9 @@ public enum OCRWorkerProcess {
             fd: STDIN_FILENO,
             idleTimeoutMs: idleExitTimeoutMs
         ) {
+            if let lang = header.appLanguage {
+                L10n.current = lang
+            }
             let responseFrame: Data? = autoreleasepool {
                 guard let image = OCRWorkerImageCodec.makeCGImage(
                     rgba: rgbaData,
@@ -79,17 +82,30 @@ public enum OCRWorkerProcess {
 public final class OCRWorkerClient: @unchecked Sendable {
     public static let shared = OCRWorkerClient()
 
+    /// Vertical chunking threshold (64 MB RGBA) so ultra-tall scrolling captures stay out-of-process
+    /// without exceeding IPC frame limits or polluting the menu bar app's resident memory with Vision models.
+    private static let maxSingleSliceBytes: Int = 64 * 1024 * 1024
+    private static let preferredBandHeight: Int = 4096
+    private static let bandOverlapPixels: Int = 256
+
     private let queue = DispatchQueue(label: "io.zzusec.isnip.ocr-worker", qos: .userInitiated)
     private let stateLock = NSLock()
     private var activeUserWaiters = 0
     private var prewarmScheduled = false
+    private var isRunningPrewarm = false
+    private var inFlightUserToken: AtomicCancelToken?
+    private var liveUserTokens: [ObjectIdentifier: AtomicCancelToken] = [:]
 
-    // Protected by `stateLock` so `terminateWorkerIfRunning()` can immediately terminate a hung child
-    // during app shutdown or OTA update without waiting behind a blocked `queue`.
+    // `workerProcess` is mirrored under `stateLock` ONLY so cross-thread cancellation / shutdown
+    // can signal the child process (`terminate()` / `SIGKILL`) to wake blocked `poll()` via kernel peer EOF.
+    // Parent-side pipe `FileHandle`s (`stdinPipe`, `stdoutPipe`) are owned and closed EXCLUSIVELY on `queue`
+    // to prevent POSIX FD-reuse races while `queue` is inside `poll`/`read`/`write`.
     private var workerProcess: Process?
+    private var workerHasServedRequest = false
+
+    // Accessed exclusively on `queue`:
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
-    private var workerHasServedRequest = false
     private var sigPipeIgnored = false
 
     private init() {}
@@ -107,17 +123,25 @@ public final class OCRWorkerClient: @unchecked Sendable {
             defer {
                 stateLock.withLock { prewarmScheduled = false }
             }
-            let busy = stateLock.withLock { activeUserWaiters > 0 }
-            guard !busy,
-                  !ProcessInfo.processInfo.isLowPowerModeEnabled,
+            let canStartPrewarm = stateLock.withLock { () -> Bool in
+                if activeUserWaiters > 0 { return false }
+                isRunningPrewarm = true
+                return true
+            }
+            guard canStartPrewarm else { return }
+            defer {
+                stateLock.withLock { isRunningPrewarm = false }
+            }
+            guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
                   let warmupImage = LocalVisionOCR.makeWarmupImage() else {
                 return
             }
-            _ = try? sendLocked(
+            _ = try? recognizeViaWorkerOnQueue(
                 image: warmupImage,
                 languagePreference: languagePreference,
                 detectBarcodes: true,
-                timeoutMs: 90_000
+                timeoutMs: 90_000,
+                shouldAbort: { self.stateLock.withLock { self.activeUserWaiters > 0 } }
             )
         }
     }
@@ -132,25 +156,52 @@ public final class OCRWorkerClient: @unchecked Sendable {
         }
         try Task.checkCancellation()
         let cancelToken = AtomicCancelToken()
-        stateLock.withLock { activeUserWaiters += 1 }
+        let tokenID = ObjectIdentifier(cancelToken)
+        let shouldPreemptPrewarm = stateLock.withLock { () -> Bool in
+            activeUserWaiters += 1
+            liveUserTokens[tokenID] = cancelToken
+            return isRunningPrewarm
+        }
+        if shouldPreemptPrewarm {
+            interruptRunningWorkerProcess(forceKill: true)
+        }
         defer {
-            stateLock.withLock { activeUserWaiters = max(0, activeUserWaiters - 1) }
+            stateLock.withLock {
+                activeUserWaiters = max(0, activeUserWaiters - 1)
+                liveUserTokens.removeValue(forKey: tokenID)
+            }
         }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
                     if cancelToken.isCancelled {
+                        _ = stateLock.withLock {
+                            liveUserTokens.removeValue(forKey: tokenID)
+                        }
                         continuation.resume(throwing: CancellationError())
                         return
                     }
+                    stateLock.withLock {
+                        inFlightUserToken = cancelToken
+                    }
+                    defer {
+                        stateLock.withLock {
+                            if inFlightUserToken === cancelToken {
+                                inFlightUserToken = nil
+                            }
+                            liveUserTokens.removeValue(forKey: tokenID)
+                        }
+                    }
+
                     let timeoutMs: Int32 = stateLock.withLock { workerHasServedRequest ? 45_000 : 120_000 }
                     do {
-                        if let workerResult = try sendLocked(
+                        if let workerResult = try recognizeViaWorkerOnQueue(
                             image: cgImage,
                             languagePreference: languagePreference,
                             detectBarcodes: detectBarcodes,
-                            timeoutMs: timeoutMs
+                            timeoutMs: timeoutMs,
+                            shouldAbort: { cancelToken.isCancelled }
                         ) {
                             if cancelToken.isCancelled {
                                 continuation.resume(throwing: CancellationError())
@@ -166,35 +217,152 @@ public final class OCRWorkerClient: @unchecked Sendable {
                         let fallback = try LocalVisionOCR.recognizeDetailed(
                             cgImage: cgImage,
                             languagePreference: languagePreference,
-                            detectBarcodes: detectBarcodes
+                            detectBarcodes: detectBarcodes,
+                            shouldCancel: { cancelToken.isCancelled }
                         )
-                        continuation.resume(returning: fallback)
+                        if cancelToken.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(returning: fallback)
+                        }
                     } catch {
-                        continuation.resume(throwing: error)
+                        if cancelToken.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
             }
         } onCancel: {
             cancelToken.cancel()
+            let shouldInterrupt = stateLock.withLock { () -> Bool in
+                if inFlightUserToken === cancelToken {
+                    return true
+                }
+                if !liveUserTokens.isEmpty && liveUserTokens.values.allSatisfy({ $0.isCancelled }) {
+                    return true
+                }
+                return false
+            }
+            if shouldInterrupt {
+                interruptRunningWorkerProcess(forceKill: true)
+            }
         }
     }
 
-    /// Synchronously tears down the worker subprocess immediately (safe to call from `applicationWillTerminate` / OTA).
+    /// Terminates any running worker subprocess immediately without closing parent-side pipe FDs off `queue`
+    /// (safe to call synchronously from `applicationWillTerminate` or OTA update).
     public func terminateWorkerIfRunning() {
-        teardownWorker(terminateProcess: true)
+        interruptRunningWorkerProcess(forceKill: true)
+        queue.async { [self] in
+            closeWorkerPipesOnQueue(terminateProcess: false)
+        }
     }
 
-    /// Returns `nil` only for transport/spawn failures (eligible for in-process fallback).
-    /// Throws when Vision explicitly returned an error (preserving exact user-facing diagnostics).
-    private func sendLocked(
+    /// Cross-thread safe process termination: signals ONLY the child `Process` so the kernel closes
+    /// the peer ends of `stdin`/`stdout`, waking any blocked `poll()` on `queue` cleanly with `EOF`/`EPIPE`.
+    private func interruptRunningWorkerProcess(forceKill: Bool) {
+        let proc = stateLock.withLock { workerProcess }
+        guard let proc, proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        if forceKill && pid > 0 {
+            _ = Darwin.kill(pid, SIGKILL)
+        }
+    }
+
+    // MARK: - Serial `queue`-isolated Worker Transport & Vertical Band Chunking
+
+    private func recognizeViaWorkerOnQueue(
         image: CGImage,
         languagePreference: String,
         detectBarcodes: Bool,
-        timeoutMs: Int32
+        timeoutMs: Int32,
+        shouldAbort: () -> Bool
+    ) throws -> OCRRecognitionResult? {
+        if shouldAbort() {
+            throw CancellationError()
+        }
+        let (pixels, ov1) = image.width.multipliedReportingOverflow(by: image.height)
+        let (totalBytes, ov2) = pixels.multipliedReportingOverflow(by: 4)
+        let needsChunking = ov1 || ov2 || totalBytes > Self.maxSingleSliceBytes
+
+        if !needsChunking {
+            return try sendSingleSliceOnQueue(
+                image: image,
+                languagePreference: languagePreference,
+                detectBarcodes: detectBarcodes,
+                timeoutMs: timeoutMs,
+                shouldAbort: shouldAbort
+            )
+        }
+
+        let (rowBytes, rowOverflow) = image.width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, rowBytes > 0, rowBytes <= Self.maxSingleSliceBytes else {
+            return nil
+        }
+
+        let bandHeight = min(Self.preferredBandHeight, max(512, Self.maxSingleSliceBytes / rowBytes))
+        let overlap = min(Self.bandOverlapPixels, bandHeight / 4)
+        let step = max(1, bandHeight - overlap)
+
+        var bandRects: [CGRect] = []
+        var y = 0
+        while y < image.height {
+            let h = min(bandHeight, image.height - y)
+            bandRects.append(CGRect(x: 0, y: y, width: image.width, height: h))
+            if y + h >= image.height { break }
+            y += step
+        }
+
+        var bandResults: [OCRRecognitionResult] = []
+        bandResults.reserveCapacity(bandRects.count)
+
+        for (idx, rect) in bandRects.enumerated() {
+            if shouldAbort() {
+                throw CancellationError()
+            }
+            let sliceTimeout: Int32 = (idx == 0) ? timeoutMs : 45_000
+            let sliceOutcome: OCRRecognitionResult? = try autoreleasepool {
+                guard let cropped = image.cropping(to: rect) else {
+                    return nil
+                }
+                return try sendSingleSliceOnQueue(
+                    image: cropped,
+                    languagePreference: languagePreference,
+                    detectBarcodes: detectBarcodes,
+                    timeoutMs: sliceTimeout,
+                    shouldAbort: shouldAbort
+                )
+            }
+            if shouldAbort() {
+                throw CancellationError()
+            }
+            guard let sliceResult = sliceOutcome else {
+                return nil
+            }
+            bandResults.append(sliceResult)
+        }
+
+        return Self.mergeVerticalBandResults(bandResults)
+    }
+
+    /// Returns `nil` only for transport/spawn failures (eligible for in-process fallback).
+    /// Throws `CancellationError` if aborted, or `NSError` when Vision explicitly returned an error.
+    private func sendSingleSliceOnQueue(
+        image: CGImage,
+        languagePreference: String,
+        detectBarcodes: Bool,
+        timeoutMs: Int32,
+        shouldAbort: () -> Bool
     ) throws -> OCRRecognitionResult? {
         if !sigPipeIgnored {
             signal(SIGPIPE, SIG_IGN)
             sigPipeIgnored = true
+        }
+        if shouldAbort() {
+            throw CancellationError()
         }
         guard let rgba = OCRWorkerImageCodec.extractRGBA(from: image) else {
             return nil
@@ -203,20 +371,29 @@ public final class OCRWorkerClient: @unchecked Sendable {
             width: image.width,
             height: image.height,
             languagePreference: languagePreference,
-            detectBarcodes: detectBarcodes
+            detectBarcodes: detectBarcodes,
+            appLanguage: L10n.current
         )
-        guard let requestFrame = try? OCRWorkerFrameCodec.encodeRequest(header: header, rgbaData: rgba) else {
-            return nil
-        }
 
         for attempt in 0..<2 {
-            guard let handles = ensureWorkerRunning() else {
-                teardownWorker(terminateProcess: true)
+            if shouldAbort() {
+                closeWorkerPipesOnQueue(terminateProcess: true)
+                throw CancellationError()
+            }
+            guard let handles = ensureWorkerRunningOnQueue() else {
+                closeWorkerPipesOnQueue(terminateProcess: true)
                 return nil
             }
-            if OCRWorkerPipeIO.writeAll(fd: handles.inFD, data: requestFrame, timeoutMs: 10_000),
-               let response = OCRWorkerPipeIO.readResponseFrame(fd: handles.outFD, timeoutMs: timeoutMs) {
+            if OCRWorkerPipeIO.writeRequestFrame(
+                fd: handles.inFD,
+                header: header,
+                rgbaData: rgba,
+                timeoutMs: 15_000
+            ), let response = OCRWorkerPipeIO.readResponseFrame(fd: handles.outFD, timeoutMs: timeoutMs) {
                 stateLock.withLock { workerHasServedRequest = true }
+                if shouldAbort() {
+                    throw CancellationError()
+                }
                 if let errMsg = response.errorMessage, !errMsg.isEmpty {
                     throw NSError(domain: "iSnip.OCR", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: errMsg
@@ -224,24 +401,24 @@ public final class OCRWorkerClient: @unchecked Sendable {
                 }
                 return response.recognitionResult
             }
-            teardownWorker(terminateProcess: true)
+            closeWorkerPipesOnQueue(terminateProcess: true)
+            if shouldAbort() {
+                throw CancellationError()
+            }
             if attempt == 1 { break }
         }
         return nil
     }
 
-    private func ensureWorkerRunning() -> (inFD: Int32, outFD: Int32)? {
-        if let existing = stateLock.withLock({ () -> (Int32, Int32)? in
-            guard let proc = workerProcess, proc.isRunning,
-                  let inPipe = stdinPipe, let outPipe = stdoutPipe else {
-                return nil
-            }
+    private func ensureWorkerRunningOnQueue() -> (inFD: Int32, outFD: Int32)? {
+        if let proc = stateLock.withLock({ workerProcess }),
+           proc.isRunning,
+           let inPipe = stdinPipe,
+           let outPipe = stdoutPipe {
             return (inPipe.fileHandleForWriting.fileDescriptor, outPipe.fileHandleForReading.fileDescriptor)
-        }) {
-            return existing
         }
 
-        teardownWorker(terminateProcess: true)
+        closeWorkerPipesOnQueue(terminateProcess: true)
         guard let execURL = resolveExecutableURL() else {
             return nil
         }
@@ -257,36 +434,139 @@ public final class OCRWorkerClient: @unchecked Sendable {
         do {
             try proc.run()
         } catch {
+            try? inPipe.fileHandleForReading.close()
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
             return nil
         }
         // Close child-side ends in parent so EOF propagates cleanly.
         try? inPipe.fileHandleForReading.close()
         try? outPipe.fileHandleForWriting.close()
 
+        stdinPipe = inPipe
+        stdoutPipe = outPipe
         stateLock.withLock {
             workerProcess = proc
-            stdinPipe = inPipe
-            stdoutPipe = outPipe
             workerHasServedRequest = false
         }
         return (inPipe.fileHandleForWriting.fileDescriptor, outPipe.fileHandleForReading.fileDescriptor)
     }
 
-    private func teardownWorker(terminateProcess: Bool) {
-        let (proc, inPipe, outPipe) = stateLock.withLock { () -> (Process?, Pipe?, Pipe?) in
+    private func closeWorkerPipesOnQueue(terminateProcess: Bool) {
+        let proc = stateLock.withLock { () -> Process? in
             let p = workerProcess
-            let ip = stdinPipe
-            let op = stdoutPipe
             workerProcess = nil
-            stdinPipe = nil
-            stdoutPipe = nil
             workerHasServedRequest = false
-            return (p, ip, op)
+            return p
         }
+        let inPipe = stdinPipe
+        let outPipe = stdoutPipe
+        stdinPipe = nil
+        stdoutPipe = nil
+
         if let inPipe { try? inPipe.fileHandleForWriting.close() }
         if let outPipe { try? outPipe.fileHandleForReading.close() }
         if terminateProcess, let proc, proc.isRunning {
+            let pid = proc.processIdentifier
             proc.terminate()
+            if pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    private static func mergeVerticalBandResults(_ results: [OCRRecognitionResult]) -> OCRRecognitionResult {
+        guard !results.isEmpty else {
+            return OCRRecognitionResult(rawText: "", paragraphText: "")
+        }
+        if results.count == 1 {
+            return results[0]
+        }
+
+        var mergedBarcodes: [String] = []
+        var accumulatedLines: [String] = []
+
+        for band in results {
+            for code in band.barcodes where !code.isEmpty && !mergedBarcodes.contains(code) {
+                mergedBarcodes.append(code)
+            }
+            let trimmedBand = band.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedBand.isEmpty {
+                continue
+            }
+            let bandLines = band.rawText.components(separatedBy: "\n")
+            if accumulatedLines.isEmpty {
+                accumulatedLines = bandLines
+                continue
+            }
+            appendDeduplicatedOverlapLines(bandLines, into: &accumulatedLines)
+        }
+
+        let mergedRawText = accumulatedLines.joined(separator: "\n")
+        let mergedParagraphText = OCRLinesJoiner.mergeWrappedParagraphs(mergedRawText)
+        return OCRRecognitionResult(
+            rawText: mergedRawText,
+            paragraphText: mergedParagraphText,
+            barcodes: mergedBarcodes
+        )
+    }
+
+    private static func appendDeduplicatedOverlapLines(_ nextLines: [String], into accLines: inout [String]) {
+        guard !nextLines.isEmpty else { return }
+        let windowSize = 24
+        let accTailStart = max(0, accLines.count - windowSize)
+        let nextHeadLimit = min(nextLines.count, windowSize)
+
+        var bestMatch: (aIdx: Int, bIdx: Int, runLen: Int, nonEmptyCount: Int, charScore: Int)?
+
+        for aIdx in accTailStart..<accLines.count {
+            let aNorm0 = accLines[aIdx].trimmingCharacters(in: .whitespaces)
+            for bIdx in 0..<min(nextHeadLimit, 4) {
+                let bNorm0 = nextLines[bIdx].trimmingCharacters(in: .whitespaces)
+                guard aNorm0 == bNorm0 else { continue }
+
+                var runLen = 0
+                var nonEmptyCount = 0
+                var charScore = 0
+                while (aIdx + runLen) < accLines.count
+                        && (bIdx + runLen) < nextHeadLimit {
+                    let an = accLines[aIdx + runLen].trimmingCharacters(in: .whitespaces)
+                    let bn = nextLines[bIdx + runLen].trimmingCharacters(in: .whitespaces)
+                    guard an == bn else { break }
+                    runLen += 1
+                    if !an.isEmpty {
+                        nonEmptyCount += 1
+                        charScore += an.count
+                    }
+                }
+                guard nonEmptyCount > 0 else { continue }
+
+                let trailingAfterMatch = accLines.count - (aIdx + runLen)
+                let isExactSeam = (trailingAfterMatch == 0 && bIdx == 0)
+                let isNearSeamAnchor = (trailingAfterMatch <= 2 && bIdx <= 2 && (nonEmptyCount >= 2 || charScore >= 6))
+                guard isExactSeam || isNearSeamAnchor else { continue }
+
+                if let prev = bestMatch {
+                    if nonEmptyCount > prev.nonEmptyCount
+                        || (nonEmptyCount == prev.nonEmptyCount && charScore > prev.charScore) {
+                        bestMatch = (aIdx, bIdx, runLen, nonEmptyCount, charScore)
+                    }
+                } else {
+                    bestMatch = (aIdx, bIdx, runLen, nonEmptyCount, charScore)
+                }
+            }
+        }
+
+        if let match = bestMatch {
+            if match.aIdx + match.runLen < accLines.count {
+                accLines.removeSubrange((match.aIdx + match.runLen)..<accLines.count)
+            }
+            if match.bIdx + match.runLen < nextLines.count {
+                accLines.append(contentsOf: nextLines[(match.bIdx + match.runLen)..<nextLines.count])
+            }
+        } else {
+            accLines.append(contentsOf: nextLines)
         }
     }
 

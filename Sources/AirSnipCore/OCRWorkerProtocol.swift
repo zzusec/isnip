@@ -7,12 +7,20 @@ public struct OCRWorkerRequestHeader: Codable, Equatable, Sendable {
     public let height: Int
     public let languagePreference: String
     public let detectBarcodes: Bool
+    public let appLanguage: AppLanguage?
 
-    public init(width: Int, height: Int, languagePreference: String, detectBarcodes: Bool) {
+    public init(
+        width: Int,
+        height: Int,
+        languagePreference: String,
+        detectBarcodes: Bool,
+        appLanguage: AppLanguage? = nil
+    ) {
         self.width = width
         self.height = height
         self.languagePreference = languagePreference
         self.detectBarcodes = detectBarcodes
+        self.appLanguage = appLanguage
     }
 
     /// Returns `nil` when dimensions are non-positive or byte count overflows `Int`.
@@ -62,23 +70,28 @@ public enum OCRWorkerFrameCodec {
     public static let maxPayloadBytes: Int = 256 * 1024 * 1024
     public static let maxResponseBytes: Int = 16 * 1024 * 1024
 
-    public static func encodeRequest(header: OCRWorkerRequestHeader, rgbaData: Data) throws -> Data {
+    public static func encodeRequestPrefix(header: OCRWorkerRequestHeader, payloadByteCount: Int) throws -> Data {
         let headerJSON = try JSONEncoder().encode(header)
         guard let expectedBytes = header.expectedPayloadBytes,
               expectedBytes > 0,
               headerJSON.count <= maxHeaderBytes,
-              rgbaData.count == expectedBytes,
-              rgbaData.count <= maxPayloadBytes else {
+              payloadByteCount == expectedBytes,
+              payloadByteCount <= maxPayloadBytes else {
             throw NSError(domain: "iSnip.OCRWorker", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: "Invalid OCR worker request dimensions or payload size"
             ])
         }
         var out = Data()
-        out.reserveCapacity(12 + headerJSON.count + rgbaData.count)
+        out.reserveCapacity(12 + headerJSON.count)
         appendUInt32BE(requestMagic, to: &out)
         appendUInt32BE(UInt32(headerJSON.count), to: &out)
         out.append(headerJSON)
-        appendUInt32BE(UInt32(rgbaData.count), to: &out)
+        appendUInt32BE(UInt32(payloadByteCount), to: &out)
+        return out
+    }
+
+    public static func encodeRequest(header: OCRWorkerRequestHeader, rgbaData: Data) throws -> Data {
+        var out = try encodeRequestPrefix(header: header, payloadByteCount: rgbaData.count)
         out.append(rgbaData)
         return out
     }
@@ -291,6 +304,21 @@ public enum OCRWorkerPipeIO {
             }
             return true
         }
+    }
+
+    public static func writeRequestFrame(
+        fd: Int32,
+        header: OCRWorkerRequestHeader,
+        rgbaData: Data,
+        timeoutMs: Int32 = 15_000
+    ) -> Bool {
+        guard let prefix = try? OCRWorkerFrameCodec.encodeRequestPrefix(header: header, payloadByteCount: rgbaData.count) else {
+            return false
+        }
+        guard writeAll(fd: fd, data: prefix, timeoutMs: min(5_000, timeoutMs)) else {
+            return false
+        }
+        return writeAll(fd: fd, data: rgbaData, timeoutMs: timeoutMs)
     }
 
     public static func readRequestFrame(

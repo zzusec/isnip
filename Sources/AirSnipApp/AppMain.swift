@@ -35,6 +35,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         super.init()
 
         self.ocrBubbleManager.appLanguage = loadedConfig.language
+        ToastHUD.preferredAppearance = Self.nsAppearance(for: loadedConfig.theme)
         // SettingsWindowController is created lazily in openSettings() and released on close
         // to keep idle resident memory minimal.
 
@@ -55,6 +56,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 rawSelectionImage: pin.cgImage,
                 anchorScreenPoint: anchor,
                 config: self.config
+            )
+        }
+        pinManager.onRequestTranslatePin = { [weak self] pin in
+            guard let self, self.translationAvailable() else { return }
+            let f = pin.window.frame
+            let anchor = NSPoint(x: f.midX, y: f.midY)
+            self.ocrBubbleManager.recognizeAndPresent(
+                rawSelectionImage: pin.cgImage,
+                anchorScreenPoint: anchor,
+                config: self.config,
+                translateOnCompletion: true
             )
         }
 
@@ -100,20 +112,122 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             case .translateCapture:
                 self.triggerOCRTranslation()
             case .pin:
+                self.cleanupStaleCaptureSessionIfNeeded()
+                if let active = self.activeCaptureSession, active.triggerPinActiveSelectionIfAvailable() {
+                    return
+                }
                 self.triggerGlobalPinFromClipboard()
             case .pinBorderToggle:
                 self.pinManager.toggleAllBorders()
             }
         }
+        hotkeyManager.onRegistrationErrorsChanged = { [weak self] errs in
+            self?.hotkeyRegistrationErrors = errs
+        }
+    }
+
+    public static func installStandardEditMainMenuIfNeeded() {
+        let app = NSApplication.shared
+        guard app.mainMenu == nil else { return }
+
+        let mainMenu = NSMenu(title: "MainMenu")
+
+        let appMenuItem = NSMenuItem(title: "iSnip", action: nil, keyEquivalent: "")
+        let appSubmenu = NSMenu(title: "iSnip")
+        appSubmenu.addItem(
+            withTitle: "Quit iSnip",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appSubmenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: "Edit")
+
+        let undoItem = NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        undoItem.keyEquivalentModifierMask = [.command]
+        editMenu.addItem(undoItem)
+
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+
+        editMenu.addItem(.separator())
+
+        let cutItem = NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        cutItem.keyEquivalentModifierMask = [.command]
+        editMenu.addItem(cutItem)
+
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        copyItem.keyEquivalentModifierMask = [.command]
+        editMenu.addItem(copyItem)
+
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        pasteItem.keyEquivalentModifierMask = [.command]
+        editMenu.addItem(pasteItem)
+
+        let selectAllItem = NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        selectAllItem.keyEquivalentModifierMask = [.command]
+        editMenu.addItem(selectAllItem)
+
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        app.mainMenu = mainMenu
+    }
+
+    private static func nsAppearance(for theme: ThemeSetting) -> NSAppearance? {
+        switch theme {
+        case .follow:
+            return nil
+        case .light:
+            return NSAppearance(named: .aqua)
+        case .dark:
+            return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    private func syncThemeAppearance() {
+        ToastHUD.preferredAppearance = Self.nsAppearance(for: config.theme)
+        settingsController?.refreshTheme()
+        otaUpdater.refreshTheme(config.theme)
+        selectionTranslation.refreshTheme(config.theme)
+    }
+
+    public nonisolated static func cleanupOrphanedRecordingTempFiles(olderThan ageSeconds: TimeInterval = 12 * 60 * 60) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("isnip-recordings", isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-ageSeconds)
+        for item in items {
+            let attrs = try? fm.attributesOfItem(atPath: item.path)
+            let mtime = (attrs?[.modificationDate] as? Date)
+                ?? (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let mtime, mtime < cutoff {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     public func bootstrap() {
+        Self.installStandardEditMainMenuIfNeeded()
+        syncThemeAppearance()
         setupStatusBarItem()
         hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys)
         if #available(macOS 15.0, *) {
             selectionTranslation.setEnabled(config.translation.showSelectionButton)
         }
         OCRWorkerClient.shared.scheduleBackgroundPrewarm(languagePreference: config.ocr.language)
+        Task.detached(priority: .utility) {
+            Self.cleanupOrphanedRecordingTempFiles()
+        }
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -148,11 +262,15 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     public func updateConfig(_ mutate: (inout AirSnipConfig) -> Void) {
         let oldHotkeys = config.hotkeys
         let oldLang = config.language
+        let oldTheme = config.theme
         let oldSelectionButton = config.translation.showSelectionButton
         let oldAutoCheckUpdate = config.autoCheckUpdate
         mutate(&config)
         L10n.current = config.language
         try? config.save(to: configURL)
+        if config.theme != oldTheme {
+            syncThemeAppearance()
+        }
         if config.language != oldLang {
             ocrBubbleManager.appLanguage = config.language
             otaUpdater.appLanguage = config.language
@@ -260,29 +378,49 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private func populateStatusMenu(_ menu: NSMenu) {
+        menu.autoenablesItems = false
         let l = config.language
-        if let rec = activeRecordingSession, rec.isActivelyRecordingOrPaused {
-            let stopTitle = L10n.tr("完成录制 (\(rec.formattedTimer))", "Stop Recording (\(rec.formattedTimer))", in: l)
-            let stopItem = NSMenuItem(title: stopTitle, action: #selector(menuStopRecording), keyEquivalent: "")
-            applyMenuShortcut(config.hotkeys.recordCapture, to: stopItem, baseTitle: stopTitle)
-            stopItem.image = menuIcon("stop.circle.fill")
-            stopItem.target = self
-            menu.addItem(stopItem)
+        let isCaptureLocked = (activeRecordingSession != nil || activeLongshotSession != nil)
 
-            let pauseTitle = (rec.phase == .paused)
-                ? L10n.tr("继续录制", "Resume Recording", in: l)
-                : L10n.tr("暂停录制", "Pause Recording", in: l)
-            let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(menuTogglePauseRecording), keyEquivalent: "")
-            pauseItem.image = menuIcon(rec.phase == .paused ? "play.circle" : "pause.circle")
-            pauseItem.target = self
-            menu.addItem(pauseItem)
+        if let rec = activeRecordingSession {
+            switch rec.phase {
+            case .recording, .paused:
+                let stopTitle = L10n.tr("完成录制 (\(rec.formattedTimer))", "Stop Recording (\(rec.formattedTimer))", in: l)
+                let stopItem = NSMenuItem(title: stopTitle, action: #selector(menuStopRecording), keyEquivalent: "")
+                let stopShortcut = config.hotkeys.recordCapture.isUnbound
+                    ? config.hotkeys.windowRecordCapture
+                    : config.hotkeys.recordCapture
+                applyMenuShortcut(stopShortcut, to: stopItem, baseTitle: stopTitle)
+                stopItem.image = menuIcon("stop.circle.fill")
+                stopItem.target = self
+                menu.addItem(stopItem)
 
-            let cancelTitle = L10n.tr("取消录制", "Cancel Recording", in: l)
-            let cancelItem = NSMenuItem(title: cancelTitle, action: #selector(menuCancelRecording), keyEquivalent: "")
-            cancelItem.image = menuIcon("xmark.circle")
-            cancelItem.target = self
-            menu.addItem(cancelItem)
-            menu.addItem(.separator())
+                let pauseTitle = (rec.phase == .paused)
+                    ? L10n.tr("继续录制", "Resume Recording", in: l)
+                    : L10n.tr("暂停录制", "Pause Recording", in: l)
+                let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(menuTogglePauseRecording), keyEquivalent: "")
+                pauseItem.image = menuIcon(rec.phase == .paused ? "play.circle" : "pause.circle")
+                pauseItem.target = self
+                menu.addItem(pauseItem)
+
+                let cancelTitle = L10n.tr("取消录制", "Cancel Recording", in: l)
+                let cancelItem = NSMenuItem(title: cancelTitle, action: #selector(menuCancelRecording), keyEquivalent: "")
+                cancelItem.image = menuIcon("xmark.circle")
+                cancelItem.target = self
+                menu.addItem(cancelItem)
+                menu.addItem(.separator())
+
+            case .countdown, .starting:
+                let cancelTitle = L10n.tr("取消录制", "Cancel Recording", in: l)
+                let cancelItem = NSMenuItem(title: cancelTitle, action: #selector(menuCancelRecording), keyEquivalent: "")
+                cancelItem.image = menuIcon("xmark.circle")
+                cancelItem.target = self
+                menu.addItem(cancelItem)
+                menu.addItem(.separator())
+
+            default:
+                break
+            }
         }
 
         if let rel = otaUpdater.availableRelease {
@@ -298,6 +436,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.screenshot, to: capItem, baseTitle: capTitle)
         capItem.image = menuIcon("viewfinder")
         capItem.target = self
+        capItem.isEnabled = !isCaptureLocked
         menu.addItem(capItem)
 
         let winTitle = L10n.tr("窗体截图", "Capture Window", in: l)
@@ -305,6 +444,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.windowCapture, to: winCapItem, baseTitle: winTitle)
         winCapItem.image = menuIcon("macwindow")
         winCapItem.target = self
+        winCapItem.isEnabled = !isCaptureLocked
         menu.addItem(winCapItem)
 
         let lsTitle = L10n.tr("页面长截图", "Scrolling Capture", in: l)
@@ -312,6 +452,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.longshotCapture, to: lsCapItem, baseTitle: lsTitle)
         lsCapItem.image = menuIcon("arrow.up.and.down.text.horizontal")
         lsCapItem.target = self
+        lsCapItem.isEnabled = !isCaptureLocked
         menu.addItem(lsCapItem)
 
         let recTitle = L10n.tr("屏幕录像", "Record Screen", in: l)
@@ -319,7 +460,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.recordCapture, to: recItem, baseTitle: recTitle)
         recItem.image = menuIcon("record.circle")
         recItem.target = self
-        recItem.isEnabled = (activeRecordingSession == nil)
+        recItem.isEnabled = !isCaptureLocked
         menu.addItem(recItem)
 
         let winRecTitle = L10n.tr("窗体录像", "Record Window", in: l)
@@ -327,7 +468,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.windowRecordCapture, to: winRecItem, baseTitle: winRecTitle)
         winRecItem.image = menuIcon("macwindow.badge.plus")
         winRecItem.target = self
-        winRecItem.isEnabled = (activeRecordingSession == nil)
+        winRecItem.isEnabled = !isCaptureLocked
         menu.addItem(winRecItem)
 
         let ocrTitle = L10n.tr("截图识字", "Capture & OCR", in: l)
@@ -335,6 +476,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.ocrCapture, to: ocrCapItem, baseTitle: ocrTitle)
         ocrCapItem.image = menuIcon("text.viewfinder")
         ocrCapItem.target = self
+        ocrCapItem.isEnabled = !isCaptureLocked
         menu.addItem(ocrCapItem)
 
         let selTitle = L10n.tr("划词翻译", "Translate Selection", in: l)
@@ -349,6 +491,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         applyMenuShortcut(config.hotkeys.translateCapture, to: translateCaptureItem, baseTitle: trCapTitle)
         translateCaptureItem.image = menuIcon("translate", fallback: "character.book.closed")
         translateCaptureItem.target = self
+        translateCaptureItem.isEnabled = !isCaptureLocked
         menu.addItem(translateCaptureItem)
 
         let pinTitle = L10n.tr("剪贴板贴图", "Pin from Clipboard", in: l)
@@ -541,6 +684,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             guard let closedWindow = note.object as? NSWindow,
                   closedWindow.toolbar?.identifier == "io.zzusec.airsnip.settings.toolbar" else {
                 return
+            }
+            MainActor.assumeIsolated {
+                self?.hotkeyManager.setSuspended(false)
             }
             DispatchQueue.main.async { [weak self, weak closedWindow] in
                 MainActor.assumeIsolated {
@@ -755,6 +901,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func makeSessionCoordinator(mode: CaptureSessionCoordinator.SessionMode, translateOCR: Bool = false) -> CaptureSessionCoordinator {
         let coordinator = CaptureSessionCoordinator(config: config, mode: mode)
+        coordinator.isTranslatingOCRCapture = translateOCR
 
         coordinator.onConfigMutated = { [weak self] updated in
             self?.config = updated
@@ -808,6 +955,15 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 translateOnCompletion: translateOCR
             )
         }
+        coordinator.onStartTranslateOCR = { [weak self] rawImg, anchor in
+            guard let self, self.translationAvailable() else { return }
+            self.ocrBubbleManager.recognizeAndPresent(
+                rawSelectionImage: rawImg,
+                anchorScreenPoint: anchor,
+                config: self.config,
+                translateOnCompletion: true
+            )
+        }
         coordinator.onStartLongshot = { [weak self] screen, vpRect, initBuf, forceAutoScroll in
             guard let self else { return }
             self.beginLongshotSession(
@@ -858,9 +1014,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             guard let self else { return }
             self.activeLongshotSession = nil
             MemoryReclaimer.schedule()
-            OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: self.config)
             var cfg = self.config
             let showToast = cfg.showCompletionToast
+            let isSilentDirectSave = !forceDialog && !cfg.askBeforeSave
             if OutputService.saveImage(
                 for: cgImg,
                 backingScale: scale,
@@ -873,6 +1029,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                     current.smartPngCompression = cfg.smartPngCompression
                     current.pngCompressionQuality = cfg.pngCompressionQuality
                     current.lastSaveDirectory = cfg.lastSaveDirectory
+                }
+                if isSilentDirectSave {
+                    OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: self.config)
                 }
                 if showToast {
                     ToastHUD.show(L10n.tr("已保存", "Saved"))
@@ -961,6 +1120,28 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         return rec
     }
 
+    public var hasProtectedActiveRecording: Bool {
+        guard let rec = activeRecordingSession else { return false }
+        switch rec.phase {
+        case .recording, .paused, .finalizing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public func discardActiveRecordingSynchronouslyForTermination() {
+        activeRecordingSession?.cancel()
+        activeRecordingSession = nil
+        let fm = FileManager.default
+        let recTempDir = fm.temporaryDirectory.appendingPathComponent("isnip-recordings", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: recTempDir, includingPropertiesForKeys: nil) {
+            for item in items {
+                try? fm.removeItem(at: item)
+            }
+        }
+    }
+
     public func cancelActiveRecordingOnTerminate() {
         activeRecordingSession?.cancel()
         activeRecordingSession = nil
@@ -991,6 +1172,35 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            guard let ctrl = controller, ctrl.hasProtectedActiveRecording else {
+                return .terminateNow
+            }
+            let lang = ctrl.config.language
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.tr(
+                "正在屏幕录像，是否放弃当前录制并退出？",
+                "Screen recording is in progress. Discard current recording and quit?",
+                in: lang
+            )
+            alert.informativeText = L10n.tr(
+                "直接退出将丢弃尚未保存的录像内容。",
+                "Quitting now will discard the unsaved screen recording.",
+                in: lang
+            )
+            alert.addButton(withTitle: L10n.tr("退出", "Quit", in: lang))
+            alert.addButton(withTitle: L10n.tr("取消", "Cancel", in: lang))
+            if alert.runModal() == .alertFirstButtonReturn {
+                ctrl.discardActiveRecordingSynchronouslyForTermination()
+                return .terminateNow
+            }
+            return .terminateCancel
+        }
     }
 
     public func applicationWillTerminate(_ notification: Notification) {

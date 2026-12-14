@@ -9,6 +9,7 @@ public final class PinManager: ObservableObject {
     @Published public private(set) var windows: [PinWindowController] = []
     public var onRequestAnnotatePin: ((PinWindowController) -> Void)?
     public var onRequestOCRPin: ((PinWindowController) -> Void)?
+    public var onRequestTranslatePin: ((PinWindowController) -> Void)?
     public var getConfig: (() -> AirSnipConfig)?
     public var updateConfig: (((inout AirSnipConfig) -> Void) -> Void)?
 
@@ -59,15 +60,21 @@ public final class PinManager: ObservableObject {
 
     public func remove(_ pin: PinWindowController) {
         pin.teardownResources()
+        pin.window.ignoresMouseEvents = true
         pin.window.orderOut(nil)
+        pin.window.contentView = nil
+        pin.window.close()
         windows.removeAll { $0 === pin }
         MemoryReclaimer.schedule()
     }
 
     public func closeAll() {
-        for w in windows {
-            w.teardownResources()
-            w.window.orderOut(nil)
+        for pin in windows {
+            pin.teardownResources()
+            pin.window.ignoresMouseEvents = true
+            pin.window.orderOut(nil)
+            pin.window.contentView = nil
+            pin.window.close()
         }
         windows.removeAll()
         MemoryReclaimer.schedule()
@@ -95,6 +102,29 @@ private final class PinPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown,
+           !(firstResponder is NSText),
+           let pinController,
+           pinController.handlePanelKeyDown(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !(firstResponder is NSText),
+           let pinController,
+           pinController.handlePanelKeyDown(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        pinController?.handleEscapeAction()
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "c",
@@ -107,7 +137,7 @@ private final class PinPanel: NSPanel {
         }
         if flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s",
            let pinController {
-            pinController.savePin(forceDialog: flags.contains(.shift))
+            pinController.savePin(forceDialog: flags.contains(.shift) || flags.contains(.option))
             return true
         }
         return super.performKeyEquivalent(with: event)
@@ -151,6 +181,7 @@ public final class PinWindowController: NSObject {
             defer: false
         )
         panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -177,6 +208,8 @@ public final class PinWindowController: NSObject {
     public func teardownResources() {
         isClosed = true
         contentView.teardownLiveText()
+        contentView.owner = nil
+        (window as? PinPanel)?.pinController = nil
     }
 
     public func updateImage(_ newImage: CGImage) {
@@ -185,13 +218,19 @@ public final class PinWindowController: NSObject {
             width: max(32.0, Double(newImage.width) / max(1.0, backingScale)),
             height: max(32.0, Double(newImage.height) / max(1.0, backingScale))
         )
-        self.zoomScale = 1.0
+        let scaledSize = NSSize(
+            width: max(16.0, round(baseSize.width * zoomScale)),
+            height: max(16.0, round(baseSize.height * zoomScale))
+        )
         var frame = window.frame
         let center = NSPoint(x: frame.midX, y: frame.midY)
-        frame.size = baseSize
-        frame.origin = NSPoint(x: center.x - baseSize.width * 0.5, y: center.y - baseSize.height * 0.5)
+        frame.size = scaledSize
+        frame.origin = NSPoint(
+            x: round(center.x - scaledSize.width * 0.5),
+            y: round(center.y - scaledSize.height * 0.5)
+        )
         window.setFrame(frame, display: true)
-        contentView.frame = NSRect(origin: .zero, size: baseSize)
+        contentView.frame = NSRect(origin: .zero, size: scaledSize)
         contentView.reloadImage(newImage, logicalSize: baseSize)
     }
 
@@ -248,9 +287,14 @@ public final class PinWindowController: NSObject {
     public func resetTransform() {
         zoomScale = 1.0
         opacity = 1.0
-        window.alphaValue = 1.0
+        window.alphaValue = isClickThrough ? 0.82 : 1.0
         var f = window.frame
+        let center = NSPoint(x: f.midX, y: f.midY)
         f.size = baseSize
+        f.origin = NSPoint(
+            x: round(center.x - baseSize.width * 0.5),
+            y: round(center.y - baseSize.height * 0.5)
+        )
         window.setFrame(f, display: true)
         contentView.frame = NSRect(origin: .zero, size: baseSize)
         contentView.refreshChrome()
@@ -262,6 +306,69 @@ public final class PinWindowController: NSObject {
 
     public func requestOCR() {
         manager?.onRequestOCRPin?(self)
+    }
+
+    public func requestTranslate() {
+        manager?.onRequestTranslatePin?(self)
+    }
+
+    public func handleEscapeAction() {
+        if contentView.clearLiveTextSelectionIfActive() {
+            window.makeFirstResponder(contentView)
+            return
+        }
+        closeSelf()
+    }
+
+    @discardableResult
+    func handlePanelKeyDown(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
+        let anyMod = cmdOrCtrl || flags.contains(.option) || flags.contains(.shift)
+
+        if cmdOrCtrl, Int(event.keyCode) == kVK_ANSI_C {
+            if !copyLiveTextSelectionIfActive() {
+                copyToClipboard()
+            }
+            return true
+        }
+        if cmdOrCtrl, Int(event.keyCode) == kVK_ANSI_S {
+            savePin(forceDialog: flags.contains(.shift) || flags.contains(.option))
+            return true
+        }
+
+        switch Int(event.keyCode) {
+        case kVK_Escape:
+            handleEscapeAction()
+            return true
+        case kVK_Space where !anyMod:
+            requestInlineAnnotate()
+            return true
+        case kVK_ANSI_T where !anyMod:
+            requestOCR()
+            return true
+        case kVK_ANSI_T where flags == .option:
+            requestTranslate()
+            return true
+        case kVK_LeftArrow where !cmdOrCtrl && !flags.contains(.option):
+            let step: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x - step, y: window.frame.origin.y))
+            return true
+        case kVK_RightArrow where !cmdOrCtrl && !flags.contains(.option):
+            let step: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x + step, y: window.frame.origin.y))
+            return true
+        case kVK_UpArrow where !cmdOrCtrl && !flags.contains(.option):
+            let step: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x, y: window.frame.origin.y + step))
+            return true
+        case kVK_DownArrow where !cmdOrCtrl && !flags.contains(.option):
+            let step: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
+            window.setFrameOrigin(NSPoint(x: window.frame.origin.x, y: window.frame.origin.y - step))
+            return true
+        default:
+            return false
+        }
     }
 
     @discardableResult
@@ -414,9 +521,9 @@ private final class PinFilePromiseDelegate: NSObject, NSFilePromiseProviderDeleg
             let raw = try ImageEncoder.encode(cgImage, format: .png, scale: max(1.0, backingScale))
             if smartCompress {
                 let compressed = PngSmartCompressor.compress(raw, quality: quality, mode: .fastQuantizeOnly)
-                try compressed.data.write(to: url, options: .atomic)
+                try compressed.data.write(to: url)
             } else {
-                try raw.write(to: url, options: .atomic)
+                try raw.write(to: url)
             }
             completionHandler(nil)
         } catch {
@@ -442,14 +549,30 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
     private var dragStartWindowOrigin: NSPoint?
     private var pendingCommandDragEvent: NSEvent?
     private var didStartFileDrag = false
+    private var didDragWindow = false
+    private var hadLiveSelectionOnMouseDown = false
     private var badgeClearTask: Task<Void, Never>?
 
     override var acceptsFirstResponder: Bool { true }
 
+    var hasActiveLiveTextSelection: Bool {
+        guard let overlay = liveTextOverlay, !overlay.isHidden else { return false }
+        return overlay.hasActiveTextSelection
+    }
+
     var activeLiveTextSelection: String? {
-        guard let overlay = liveTextOverlay, overlay.hasActiveTextSelection else { return nil }
+        guard let overlay = liveTextOverlay, !overlay.isHidden, overlay.hasActiveTextSelection else { return nil }
         let selected = overlay.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         return selected.isEmpty ? nil : overlay.selectedText
+    }
+
+    @discardableResult
+    func clearLiveTextSelectionIfActive() -> Bool {
+        guard let overlay = liveTextOverlay, !overlay.isHidden, overlay.hasActiveTextSelection else {
+            return false
+        }
+        overlay.resetSelection()
+        return true
     }
 
     override init(frame frameRect: NSRect) {
@@ -483,10 +606,21 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard bounds.contains(point) else { return nil }
-        // Command-drag always routes directly to PinCanvasView to export PNG via NSFilePromiseProvider.
-        if NSEvent.modifierFlags.contains(.command) || liveTextSuspended {
+        let localPt = superview != nil ? convert(point, from: superview) : point
+        guard bounds.contains(localPt) else { return nil }
+        let mods = NSEvent.modifierFlags
+        // Command-drag exports PNG via NSFilePromiseProvider; Option-drag always moves the pin window even over dense text.
+        if mods.contains(.command) || mods.contains(.option) || liveTextSuspended {
             return self
+        }
+        if let overlay = liveTextOverlay, !overlay.isHidden {
+            let overlayPt = overlay.convert(localPt, from: self)
+            let overInteractiveText = overlay.hasInteractiveItem(at: overlayPt)
+                || overlay.hasText(at: overlayPt)
+                || overlay.hasDataDetector(at: overlayPt)
+            if !overInteractiveText {
+                return self
+            }
         }
         return super.hitTest(point)
     }
@@ -561,6 +695,35 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
         CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
+    func overlayView(_ overlayView: ImageAnalysisOverlayView, shouldHandleKeyDownEvent event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
+        let anyMod = cmdOrCtrl || flags.contains(.option) || flags.contains(.shift)
+        switch Int(event.keyCode) {
+        case kVK_Escape:
+            return false
+        case kVK_Space where !anyMod,
+             kVK_ANSI_T where !anyMod:
+            return false
+        case kVK_ANSI_T where flags == .option:
+            return false
+        case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
+            return cmdOrCtrl || flags.contains(.option)
+        default:
+            return true
+        }
+    }
+
+    @available(macOS 14.0, *)
+    func overlayView(
+        _ overlayView: ImageAnalysisOverlayView,
+        updatedMenuFor menu: NSMenu,
+        for event: NSEvent,
+        at point: CGPoint
+    ) -> NSMenu {
+        self.menu(for: event) ?? menu
+    }
+
     func showBadgeTemporarily(_ text: String) {
         chromeView.badgeText = text
         chromeView.needsDisplay = true
@@ -581,9 +744,14 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
         window?.makeKey()
         window?.makeFirstResponder(self)
         didStartFileDrag = false
+        didDragWindow = false
         pendingCommandDragEvent = nil
+        hadLiveSelectionOnMouseDown = hasActiveLiveTextSelection
 
-        if event.clickCount == 2, activeLiveTextSelection == nil {
+        if event.clickCount == 2,
+           !hadLiveSelectionOnMouseDown,
+           !event.modifierFlags.contains(.option),
+           !event.modifierFlags.contains(.command) {
             owner?.closeSelf()
             return
         }
@@ -610,17 +778,27 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
               let startOrigin = dragStartWindowOrigin,
               let win = window else { return }
         let cur = NSEvent.mouseLocation
+        let dx = cur.x - startMouse.x
+        let dy = cur.y - startMouse.y
+        if hypot(dx, dy) >= 1.5 {
+            didDragWindow = true
+        }
         win.setFrameOrigin(NSPoint(
-            x: startOrigin.x + (cur.x - startMouse.x),
-            y: startOrigin.y + (cur.y - startMouse.y)
+            x: startOrigin.x + dx,
+            y: startOrigin.y + dy
         ))
     }
 
     override func mouseUp(with event: NSEvent) {
+        if !didDragWindow && !didStartFileDrag && event.clickCount == 1 && hadLiveSelectionOnMouseDown {
+            _ = clearLiveTextSelectionIfActive()
+        }
         dragStartMouseScreen = nil
         dragStartWindowOrigin = nil
         pendingCommandDragEvent = nil
         didStartFileDrag = false
+        didDragWindow = false
+        hadLiveSelectionOnMouseDown = false
     }
 
     private func beginCommandFileDrag(with event: NSEvent) {
@@ -659,6 +837,15 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
         context == .outsideApplication ? .copy : []
     }
 
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        dragStartMouseScreen = nil
+        dragStartWindowOrigin = nil
+        pendingCommandDragEvent = nil
+        didStartFileDrag = false
+        didDragWindow = false
+        hadLiveSelectionOnMouseDown = false
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard let owner else { return }
         // Ignore trackpad inertial momentum events so gentle gestures do not rocket to 400% or 20%.
@@ -676,54 +863,28 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
     }
 
     override func keyDown(with event: NSEvent) {
-        guard let owner, let win = window else { return }
-        let step: CGFloat = event.modifierFlags.contains(.shift) ? 5.0 : 1.0
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        if (flags.contains(.command) || flags.contains(.control)), event.keyCode == UInt16(kVK_ANSI_C) {
-            if !owner.copyLiveTextSelectionIfActive() {
-                owner.copyToClipboard()
-            }
+        if owner?.handlePanelKeyDown(event) == true {
             return
         }
-        if (flags.contains(.command) || flags.contains(.control)), event.keyCode == UInt16(kVK_ANSI_S) {
-            owner.savePin(forceDialog: flags.contains(.shift))
-            return
-        }
-
-        switch Int(event.keyCode) {
-        case kVK_Escape:
-            owner.closeSelf()
-        case kVK_Space:
-            owner.requestInlineAnnotate()
-        case kVK_ANSI_T:
-            owner.requestOCR()
-        case kVK_LeftArrow:
-            win.setFrameOrigin(NSPoint(x: win.frame.origin.x - step, y: win.frame.origin.y))
-        case kVK_RightArrow:
-            win.setFrameOrigin(NSPoint(x: win.frame.origin.x + step, y: win.frame.origin.y))
-        case kVK_UpArrow:
-            win.setFrameOrigin(NSPoint(x: win.frame.origin.x, y: win.frame.origin.y + step))
-        case kVK_DownArrow:
-            win.setFrameOrigin(NSPoint(x: win.frame.origin.x, y: win.frame.origin.y - step))
-        default:
-            super.keyDown(with: event)
-        }
+        super.keyDown(with: event)
     }
 
-    private func pinMenuIcon(_ symbolName: String) -> NSImage? {
+    private func pinMenuIcon(_ symbolName: String, fallback: String? = nil) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+            ?? fallback.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        let img = base?.withSymbolConfiguration(cfg)
         img?.isTemplate = true
         return img
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let owner else { return nil }
-        let menu = NSMenu(title: L10n.tr("贴图", "Pin"))
+        let lang = owner.currentConfig().language
+        let menu = NSMenu(title: L10n.tr("贴图", "Pin", in: lang))
         if activeLiveTextSelection != nil {
             let copySelItem = NSMenuItem(
-                title: L10n.tr("复制选中文字", "Copy Selected Text"),
+                title: L10n.tr("复制选中文字", "Copy Selected Text", in: lang),
                 action: #selector(onCopySelectedText),
                 keyEquivalent: "c"
             )
@@ -733,17 +894,22 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
             menu.addItem(.separator())
         }
 
-        let editItem = NSMenuItem(title: L10n.tr("标注", "Annotate"), action: #selector(onEdit), keyEquivalent: " ")
+        let editItem = NSMenuItem(title: L10n.tr("标注", "Annotate", in: lang), action: #selector(onEdit), keyEquivalent: " ")
         editItem.keyEquivalentModifierMask = []
         editItem.image = pinMenuIcon("paintbrush.pointed")
         editItem.target = self
         menu.addItem(editItem)
 
-        let ocrItem = NSMenuItem(title: L10n.tr("识字", "Extract Text (OCR)"), action: #selector(onOCR), keyEquivalent: "t")
+        let ocrItem = NSMenuItem(title: L10n.tr("识字", "Extract Text (OCR)", in: lang), action: #selector(onOCR), keyEquivalent: "t")
         ocrItem.keyEquivalentModifierMask = []
         ocrItem.image = pinMenuIcon("text.viewfinder")
         ocrItem.target = self
         menu.addItem(ocrItem)
+
+        let translateItem = NSMenuItem(title: L10n.tr("翻译文字", "Translate Text", in: lang), action: #selector(onTranslate), keyEquivalent: "")
+        translateItem.image = pinMenuIcon("translate", fallback: "character.book.closed")
+        translateItem.target = self
+        menu.addItem(translateItem)
 
         let copyItem = NSMenuItem(title: L10n.tr("复制图片", "Copy Image"), action: #selector(onCopy), keyEquivalent: activeLiveTextSelection == nil ? "c" : "")
         copyItem.image = pinMenuIcon("doc.on.doc")
@@ -800,6 +966,7 @@ private final class PinCanvasView: NSView, ImageAnalysisOverlayViewDelegate, NSD
     @objc private func onCopySelectedText() { _ = owner?.copyLiveTextSelectionIfActive() }
     @objc private func onEdit() { owner?.requestInlineAnnotate() }
     @objc private func onOCR() { owner?.requestOCR() }
+    @objc private func onTranslate() { owner?.requestTranslate() }
     @objc private func onCopy() { owner?.copyToClipboard() }
     @objc private func onSave() { owner?.savePin(forceDialog: false) }
     @objc private func onSaveAs() { owner?.savePin(forceDialog: true) }

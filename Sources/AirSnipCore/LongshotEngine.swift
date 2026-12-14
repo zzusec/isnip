@@ -1230,6 +1230,12 @@ public final class LongshotCanvas {
 
     private static let maxFooterSnapshots = 20
     private var segments: [(prepended: Bool, rows: Int, prevFooter: [UInt8]?)] = []
+    public private(set) var hasUndoneSinceLastAppend: Bool = false
+
+    public var pendingUndoneRowGap: Int {
+        let bodyH = max(1, frameHeight - headerHeight - footerHeight)
+        return max(0, viewportOffset + bodyH - bottomRowCount)
+    }
 
     public init(width: Int, frameHeight: Int, params: LongshotParams = LongshotParams(), maxHeight: Int = 30000) {
         self.width = width
@@ -1262,6 +1268,7 @@ public final class LongshotCanvas {
         bottomRowCount = 0
         viewportOffset = 0
         segments = []
+        hasUndoneSinceLastAppend = false
         let sig = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
         firstFrame = frame.rgba
         firstSignatures = sig
@@ -1458,8 +1465,15 @@ public final class LongshotCanvas {
             ? max(0, -topRowCount - nextOffset)
             : max(0, nextOffset + bodyHeight - bottomRowCount)
         // A reversal may revisit existing rows; after undo, the next frame must also fill
-        // the removed rows. Never splice across a gap larger than the available viewport.
-        guard newRows <= bodyHeight else { return .failed }
+        // the removed rows. Never splice across a gap larger than the available viewport,
+        // while keeping `viewportOffset` and `prevFrame` tracking the real viewport position
+        // so scrolling back up after multi-segment undo smoothly reconnects without deadlocking.
+        guard newRows <= bodyHeight else {
+            viewportOffset = nextOffset
+            prevFrame = rgba
+            prevSignatures = nextSig
+            return .failed
+        }
         viewportOffset = nextOffset
         if newRows == 0 {
             prevFrame = rgba
@@ -1508,6 +1522,7 @@ public final class LongshotCanvas {
             let evictIdx = segments.count - 1 - Self.maxFooterSnapshots
             segments[evictIdx].prevFooter = nil
         }
+        hasUndoneSinceLastAppend = false
         prevFrame = rgba
         prevSignatures = nextSig
         return totalHeight >= maxHeight ? .limitReached : .appended(offset: match.offset, rows: rows)
@@ -1543,6 +1558,7 @@ public final class LongshotCanvas {
                 footerBytes = oldFooter
             }
         }
+        hasUndoneSinceLastAppend = true
         return true
     }
 

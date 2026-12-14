@@ -16,8 +16,34 @@ public final class SmartClipboardController {
     private var activeMode: ClipboardTargetMode = .imageOnly
     private var materializedFileURL: URL?
     private var activationObserver: NSObjectProtocol?
+    private var lastExternalBundleID: String?
 
-    private init() {}
+    private static var ownBundleIdentifier: String? {
+        Bundle.main.bundleIdentifier
+    }
+
+    private static func isOwnBundleIdentifier(_ bundleID: String?) -> Bool {
+        guard let own = ownBundleIdentifier, !own.isEmpty, let candidate = bundleID else {
+            return false
+        }
+        return candidate == own
+    }
+
+    private init() {
+        let initialFrontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if !Self.isOwnBundleIdentifier(initialFrontID) {
+            lastExternalBundleID = initialFrontID
+        }
+    }
+
+    private func resolvedExternalBundleIdentifier() -> String? {
+        let currentFrontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if Self.isOwnBundleIdentifier(currentFrontID) {
+            return lastExternalBundleID
+        }
+        lastExternalBundleID = currentFrontID
+        return currentFrontID
+    }
 
     @discardableResult
     public func publishScreenshot(pngData: Data) -> UInt64 {
@@ -26,7 +52,7 @@ public final class SmartClipboardController {
         materializedFileURL = nil
 
         let targetMode = TerminalClipboardPolicy.mode(
-            forBundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            forBundleIdentifier: resolvedExternalBundleIdentifier()
         )
         writeProjection(data: pngData, mode: targetMode)
         installActivationObserverIfNeeded()
@@ -50,7 +76,7 @@ public final class SmartClipboardController {
             _ = try? TerminalClipboardTempStore.writeTemporaryPNG(pngData, toExistingURL: existingFile)
         }
         let targetMode = TerminalClipboardPolicy.mode(
-            forBundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            forBundleIdentifier: resolvedExternalBundleIdentifier()
         )
         writeProjection(data: pngData, mode: targetMode)
         return true
@@ -79,7 +105,7 @@ public final class SmartClipboardController {
             queue: .main
         ) { [weak self] note in
             let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleFrontmostAppChanged(bundleIdentifier: bundleID)
             }
         }
@@ -94,6 +120,10 @@ public final class SmartClipboardController {
             clearOwnership()
             return
         }
+        guard !Self.isOwnBundleIdentifier(bundleIdentifier) else {
+            return
+        }
+        lastExternalBundleID = bundleIdentifier
         let targetMode = TerminalClipboardPolicy.mode(forBundleIdentifier: bundleIdentifier)
         guard targetMode != activeMode else { return }
         writeProjection(data: pngData, mode: targetMode)

@@ -20,15 +20,30 @@ private final class RecordingBorderPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
+private final class ClickRipplePanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
 /// Zero-Accessibility-permission mouse click ripple highlighter inspired by QuickRecorder & Kap.
 /// Intentionally NOT added to `ScreenCaptureKit` excluded windows so tutorial viewers see crisp click feedback.
 @MainActor
 private final class MouseClickHighlighter {
-    private var panel: NSPanel?
+    private var panel: ClickRipplePanel?
     private var ringView: ClickRippleView?
     private var globalMonitor: Any?
+    private var localMonitor: Any?
     private var fadeTask: Task<Void, Never>?
     var avoidRectProvider: (() -> NSRect?)?
+
+    deinit {
+        fadeTask?.cancel()
+        if let m = globalMonitor {
+            NSEvent.removeMonitor(m)
+        }
+        if let l = localMonitor {
+            NSEvent.removeMonitor(l)
+        }
+    }
 
     var windowNumber: Int? {
         guard let num = panel?.windowNumber, num > 0 else { return nil }
@@ -36,7 +51,7 @@ private final class MouseClickHighlighter {
     }
 
     func start() {
-        guard globalMonitor == nil else { return }
+        guard globalMonitor == nil && localMonitor == nil else { return }
         ensurePanel()
         let mask: NSEvent.EventTypeMask = [
             .leftMouseDown, .leftMouseDragged, .leftMouseUp,
@@ -47,6 +62,12 @@ private final class MouseClickHighlighter {
                 self?.handleMouseEvent(ev)
             }
         }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] ev in
+            MainActor.assumeIsolated {
+                self?.handleMouseEvent(ev)
+            }
+            return ev
+        }
     }
 
     func stop() {
@@ -55,6 +76,10 @@ private final class MouseClickHighlighter {
         if let m = globalMonitor {
             NSEvent.removeMonitor(m)
             globalMonitor = nil
+        }
+        if let l = localMonitor {
+            NSEvent.removeMonitor(l)
+            localMonitor = nil
         }
         if let p = panel {
             p.ignoresMouseEvents = true
@@ -70,7 +95,7 @@ private final class MouseClickHighlighter {
     private func ensurePanel() {
         guard panel == nil else { return }
         let side: CGFloat = 52
-        let p = NSPanel(
+        let p = ClickRipplePanel(
             contentRect: NSRect(x: -200, y: -200, width: side, height: side),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -92,16 +117,16 @@ private final class MouseClickHighlighter {
 
     private func handleMouseEvent(_ event: NSEvent) {
         let loc = NSEvent.mouseLocation
-        if let avoid = avoidRectProvider?(), avoid.contains(loc) {
-            return
-        }
-        ensurePanel()
-        guard let panel, let ringView else { return }
         let side: CGFloat = 52
         let frame = NSRect(x: round(loc.x - side * 0.5), y: round(loc.y - side * 0.5), width: side, height: side)
 
         switch event.type {
         case .leftMouseDown, .rightMouseDown:
+            if let avoid = avoidRectProvider?(), avoid.contains(loc) {
+                return
+            }
+            ensurePanel()
+            guard let panel, let ringView else { return }
             fadeTask?.cancel()
             ringView.isRightClick = (event.type == .rightMouseDown)
             ringView.progress = 0.0
@@ -112,12 +137,12 @@ private final class MouseClickHighlighter {
             panel.orderFrontRegardless()
 
         case .leftMouseDragged, .rightMouseDragged:
-            if panel.isVisible {
+            if let panel, panel.isVisible {
                 panel.setFrameOrigin(frame.origin)
             }
 
         case .leftMouseUp, .rightMouseUp:
-            guard panel.isVisible else { return }
+            guard let panel, let ringView, panel.isVisible else { return }
             panel.setFrameOrigin(frame.origin)
             ringView.isHeld = false
             fadeTask?.cancel()
@@ -213,6 +238,10 @@ public final class ScreenRecordingSessionController: ObservableObject {
     private var engine: ScreenRecordingEngine?
     private var timerTask: Task<Void, Never>?
     private var countdownTask: Task<Void, Never>?
+    private var countdownLocalEscMonitor: Any?
+    private var countdownGlobalEscMonitor: Any?
+    private var countdownRegisteredTransientEsc: Bool = false
+    private var streamStoppedDuringStartupError: Error?
     private var activeSegmentStartUptime: TimeInterval?
     private var accumulatedElapsedSeconds: TimeInterval = 0
 
@@ -230,6 +259,17 @@ public final class ScreenRecordingSessionController: ObservableObject {
     deinit {
         timerTask?.cancel()
         countdownTask?.cancel()
+        if let l = countdownLocalEscMonitor {
+            NSEvent.removeMonitor(l)
+        }
+        if let g = countdownGlobalEscMonitor {
+            NSEvent.removeMonitor(g)
+        }
+        if countdownRegisteredTransientEsc {
+            Task { @MainActor in
+                GlobalHotkeyManager.shared?.unregisterTransientHotKeys()
+            }
+        }
     }
 
     public var isActivelyRecordingOrPaused: Bool {
@@ -454,6 +494,22 @@ public final class ScreenRecordingSessionController: ObservableObject {
         }
     }
 
+    fileprivate func activateHoveredScreen(_ screen: NSScreen, hoveredCandidate: WindowSnapCandidate?) {
+        guard phase == .selecting, selectionTopDown == nil else { return }
+        let changedScreen = (selectedScreen != screen)
+        selectedScreen = screen
+        hoveredWindowPreview = hoveredCandidate
+        if changedScreen {
+            for entry in selectionPanels where entry.screen != screen {
+                entry.view.clearHoverForInactiveScreen()
+            }
+        }
+        refreshOutputDimensions()
+        if changedScreen {
+            repositionSetupBarWindow(animated: true)
+        }
+    }
+
     public func setTargetMode(_ mode: TargetMode) {
         switch mode {
         case .area:
@@ -474,8 +530,8 @@ public final class ScreenRecordingSessionController: ObservableObject {
             repositionSetupBarWindow()
 
         case .window:
-            let targetScr = selectedScreen
-                ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            let targetScr = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                ?? selectedScreen
                 ?? NSScreen.main
                 ?? NSScreen.screens.first
             if let targetScr {
@@ -491,27 +547,24 @@ public final class ScreenRecordingSessionController: ObservableObject {
         targetMode = .window
         selectedScreen = screen
         isFullScreenSelection = false
+        selectionTopDown = nil
+        selectedWindowID = nil
+        selectedWindowOwnerName = nil
         for entry in selectionPanels {
             entry.view.setPureWindowPickerMode(true)
-            if entry.screen != screen {
+            if entry.screen == screen {
+                entry.view.resetToWindowHoverMode()
+            } else {
                 entry.view.clearSelectionSilently()
+                entry.view.clearHoverForInactiveScreen()
             }
         }
-        // Automatically lock onto the hovered window or frontmost window on `screen` so Window Recording is immediately visible!
-        if let entry = selectionPanels.first(where: { $0.screen == screen }),
-           let cand = entry.view.currentHoveredWindow ?? entry.view.frontmostWindowCandidate {
-            selectionTopDown = cand.rect
-            selectedWindowID = cand.windowID
-            selectedWindowOwnerName = cand.ownerName
-            hoveredWindowPreview = nil
-            entry.view.syncSelectionFromController(cand.rect, forceWindowMode: true)
+        if let entry = selectionPanels.first(where: { $0.screen == screen }) {
+            hoveredWindowPreview = entry.view.currentHoveredWindow ?? entry.view.frontmostWindowCandidate
+            entry.panel.makeKeyAndOrderFront(nil)
+            entry.panel.makeFirstResponder(entry.view)
         } else {
-            selectionTopDown = nil
-            selectedWindowID = nil
-            selectedWindowOwnerName = nil
-            for entry in selectionPanels where entry.screen == screen {
-                entry.view.clearSelectionSilently()
-            }
+            hoveredWindowPreview = nil
         }
         refreshOutputDimensions()
         repositionSetupBarWindow()
@@ -561,6 +614,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
     }
 
     public func toggleHighlightClicks() {
+        guard targetMode != .window && selectedWindowID == nil else { return }
         recordingConfig.highlightClicks.toggle()
         onRecordingConfigChanged?(recordingConfig)
     }
@@ -617,7 +671,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
         repositionSetupBarWindow()
     }
 
-    fileprivate func repositionSetupBarWindow() {
+    fileprivate func repositionSetupBarWindow(animated: Bool = false) {
         guard let win = setupBarWindow else { return }
         let screen = selectedScreen
             ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
@@ -651,7 +705,16 @@ public final class ScreenRecordingSessionController: ObservableObject {
             barX = round(vis.midX - barW * 0.5)
             barY = round(vis.minY + 34)
         }
-        win.setFrame(NSRect(x: barX, y: barY, width: barW, height: barH), display: true)
+        let targetFrame = NSRect(x: barX, y: barY, width: barW, height: barH)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                win.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            win.setFrame(targetFrame, display: true)
+        }
     }
 
     private func teardownSelectionWindows() {
@@ -694,15 +757,48 @@ public final class ScreenRecordingSessionController: ObservableObject {
         var targetWinID = selectedWindowID
 
         if let sel = selectionTopDown, sel.width >= 16 && sel.height >= 16 {
-            region = sel.clampedToBounds(width: fullRect.width, height: fullRect.height)
-            fullScreen = (targetWinID == nil) && (isFullScreenSelection
-                || (abs(region.width - fullRect.width) < 2.0 && abs(region.height - fullRect.height) < 2.0))
-        } else if targetMode == .window, let hovered = hoveredWindowPreview, hovered.windowID != 0 {
+            if targetMode == .window && targetWinID == nil {
+                if let fallbackWin = hoveredWindowPreview
+                    ?? selectionPanels.first(where: { $0.screen == screen })?.view.currentHoveredWindow
+                    ?? selectionPanels.first(where: { $0.screen == screen })?.view.frontmostWindowCandidate,
+                   fallbackWin.windowID != 0 {
+                    targetWinID = fallbackWin.windowID
+                    selectedWindowID = fallbackWin.windowID
+                    selectedWindowOwnerName = fallbackWin.ownerName
+                    region = fallbackWin.rect.clampedToBounds(width: fullRect.width, height: fullRect.height)
+                    fullScreen = false
+                } else {
+                    ToastHUD.show(
+                        L10n.tr("当前未选中有效录制窗口", "No valid target window selected", in: appLanguage),
+                        symbol: "macwindow",
+                        tint: .systemOrange,
+                        duration: 2.4
+                    )
+                    return
+                }
+            } else {
+                region = sel.clampedToBounds(width: fullRect.width, height: fullRect.height)
+                fullScreen = (targetWinID == nil) && (isFullScreenSelection
+                    || (abs(region.width - fullRect.width) < 2.0 && abs(region.height - fullRect.height) < 2.0))
+            }
+        } else if targetMode == .window,
+                  let hovered = hoveredWindowPreview
+                      ?? selectionPanels.first(where: { $0.screen == screen })?.view.currentHoveredWindow
+                      ?? selectionPanels.first(where: { $0.screen == screen })?.view.frontmostWindowCandidate,
+                  hovered.windowID != 0 {
             region = hovered.rect.clampedToBounds(width: fullRect.width, height: fullRect.height)
             targetWinID = hovered.windowID
             selectedWindowID = hovered.windowID
             selectedWindowOwnerName = hovered.ownerName
             fullScreen = false
+        } else if targetMode == .window {
+            ToastHUD.show(
+                L10n.tr("当前屏幕没有可录制的窗口", "No recordable window found on this display", in: appLanguage),
+                symbol: "macwindow",
+                tint: .systemOrange,
+                duration: 2.4
+            )
+            return
         } else {
             region = fullRect
             fullScreen = true
@@ -728,6 +824,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
         if countdownSecs > 0 {
             phase = .countdown(countdownSecs)
             onRecordingStateChanged?(phase, 0)
+            installCountdownEscMonitors()
             countdownTask?.cancel()
             countdownTask = Task { @MainActor [weak self] in
                 for remaining in stride(from: countdownSecs, through: 1, by: -1) {
@@ -736,10 +833,56 @@ public final class ScreenRecordingSessionController: ObservableObject {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 guard !Task.isCancelled, let self, case .countdown = self.phase else { return }
+                self.removeCountdownEscMonitors()
                 self.launchCaptureEngine(screen: screen, region: region, fullScreen: fullScreen, windowID: targetWinID)
             }
         } else {
             launchCaptureEngine(screen: screen, region: region, fullScreen: fullScreen, windowID: targetWinID)
+        }
+    }
+
+    private func installCountdownEscMonitors() {
+        removeCountdownEscMonitors()
+        countdownLocalEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            if Int(ev.keyCode) == kVK_Escape {
+                MainActor.assumeIsolated {
+                    self?.cancel()
+                }
+                return nil
+            }
+            return ev
+        }
+        countdownGlobalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            if Int(ev.keyCode) == kVK_Escape {
+                Task { @MainActor [weak self] in
+                    self?.cancel()
+                }
+            }
+        }
+        if let hkMgr = GlobalHotkeyManager.shared {
+            let registered = hkMgr.registerTransientHotKeys(
+                [(id: 301, keyCode: kVK_Escape, modifiers: 0)]
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.cancel()
+                }
+            }
+            countdownRegisteredTransientEsc = !registered.isEmpty
+        }
+    }
+
+    private func removeCountdownEscMonitors() {
+        if let l = countdownLocalEscMonitor {
+            NSEvent.removeMonitor(l)
+            countdownLocalEscMonitor = nil
+        }
+        if let g = countdownGlobalEscMonitor {
+            NSEvent.removeMonitor(g)
+            countdownGlobalEscMonitor = nil
+        }
+        if countdownRegisteredTransientEsc {
+            countdownRegisteredTransientEsc = false
+            GlobalHotkeyManager.shared?.unregisterTransientHotKeys()
         }
     }
 
@@ -749,8 +892,10 @@ public final class ScreenRecordingSessionController: ObservableObject {
         fullScreen: Bool,
         windowID: UInt32?
     ) {
+        removeCountdownEscMonitors()
+        streamStoppedDuringStartupError = nil
         phase = .starting
-        if recordingConfig.highlightClicks {
+        if recordingConfig.highlightClicks && windowID == nil {
             clickHighlighter.avoidRectProvider = { [weak self] in
                 self?.controlWindow?.frame
             }
@@ -778,9 +923,16 @@ public final class ScreenRecordingSessionController: ObservableObject {
                     await recEngine.cancel()
                     return
                 }
-                recEngine.onStreamStoppedUnexpectedly = { [weak self] _ in
-                    guard let self, (self.phase == .recording || self.phase == .paused) else { return }
-                    self.finishAndSave(forceDialog: false)
+                recEngine.onStreamStoppedUnexpectedly = { [weak self] err in
+                    guard let self else { return }
+                    switch self.phase {
+                    case .starting:
+                        self.streamStoppedDuringStartupError = err
+                    case .recording, .paused:
+                        self.finishAndSave(forceDialog: false)
+                    default:
+                        break
+                    }
                 }
                 self.outputPixelWidth = recEngine.pixelWidth
                 self.outputPixelHeight = recEngine.pixelHeight
@@ -792,6 +944,11 @@ public final class ScreenRecordingSessionController: ObservableObject {
                 guard self.phase == .starting else {
                     await recEngine.cancel()
                     return
+                }
+                if let startupStopErr = self.streamStoppedDuringStartupError {
+                    self.streamStoppedDuringStartupError = nil
+                    await recEngine.cancel()
+                    throw startupStopErr
                 }
                 self.engine = recEngine
                 self.accumulatedElapsedSeconds = 0
@@ -830,7 +987,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
             onRecordingStateChanged?(.paused, elapsedSeconds)
         case .paused:
             engine?.setPaused(false)
-            if recordingConfig.highlightClicks {
+            if recordingConfig.highlightClicks && selectedWindowID == nil && !(engine?.isIsolatedWindowCapture ?? false) {
                 clickHighlighter.start()
             }
             activeSegmentStartUptime = ProcessInfo.processInfo.systemUptime
@@ -856,6 +1013,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
         timerTask = nil
         countdownTask?.cancel()
         countdownTask = nil
+        removeCountdownEscMonitors()
         clickHighlighter.stop()
 
         if let segStart = activeSegmentStartUptime {
@@ -922,6 +1080,8 @@ public final class ScreenRecordingSessionController: ObservableObject {
         timerTask = nil
         countdownTask?.cancel()
         countdownTask = nil
+        removeCountdownEscMonitors()
+        streamStoppedDuringStartupError = nil
         clickHighlighter.stop()
         activeSegmentStartUptime = nil
         let activeEngine = engine
@@ -959,14 +1119,26 @@ public final class ScreenRecordingSessionController: ObservableObject {
     private func currentOwnWindowIDsExcludingClickHighlight() -> Set<Int> {
         let clickWinID = clickHighlighter.windowNumber
         var ids = Set<Int>()
+        for entry in selectionPanels {
+            let num = entry.panel.windowNumber
+            if num > 0 { ids.insert(num) }
+        }
+        if let id = setupBarWindow?.windowNumber, id > 0 { ids.insert(id) }
+        if let id = borderWindow?.windowNumber, id > 0 { ids.insert(id) }
+        if let id = controlWindow?.windowNumber, id > 0 { ids.insert(id) }
+
         for window in NSApp.windows {
             let num = window.windowNumber
-            if num > 0 && num != clickWinID {
+            guard num > 0, num != clickWinID, !(window is ClickRipplePanel) else { continue }
+            if window is LiveSelectionOverlayPanel
+                || window is RecordingControlPanel
+                || window is RecordingBorderPanel {
+                ids.insert(num)
+            } else if type(of: window) == NSPanel.self && window.level == .statusBar {
+                // Exclude transient ToastHUD panels while preserving user desktop `PinPanel` windows in recordings.
                 ids.insert(num)
             }
         }
-        if let id = borderWindow?.windowNumber, id > 0 { ids.insert(id) }
-        if let id = controlWindow?.windowNumber, id > 0 { ids.insert(id) }
         return ids
     }
 
@@ -1137,6 +1309,10 @@ private final class LiveRecordingSelectionView: NSView {
     var currentHoveredWindow: WindowSnapCandidate? { hoveredWindow }
     var frontmostWindowCandidate: WindowSnapCandidate? { windowCandidates.first(where: { $0.windowID != 0 }) }
 
+    private var isWindowTargetActive: Bool {
+        (controller?.targetMode == .window) || (controller?.selectedWindowID != nil)
+    }
+
     func setPureWindowPickerMode(_ enabled: Bool) {
         windowPickerMode = enabled
         windowDepthIndex = 0
@@ -1144,6 +1320,28 @@ private final class LiveRecordingSelectionView: NSView {
             hoveredWindow = resolveHoveredWindow(at: cursorPoint) ?? frontmostWindowCandidate
         }
         needsDisplay = true
+    }
+
+    func resetToWindowHoverMode() {
+        selection = nil
+        windowPickerMode = true
+        windowDepthIndex = 0
+        let globalMouse = NSEvent.mouseLocation
+        let sf = targetScreen.frame
+        if sf.contains(globalMouse) {
+            cursorPoint = ASPoint(Double(globalMouse.x - sf.minX), Double(sf.maxY - globalMouse.y))
+            hoveredWindow = resolveHoveredWindow(at: cursorPoint) ?? frontmostWindowCandidate
+        } else {
+            hoveredWindow = frontmostWindowCandidate
+        }
+        needsDisplay = true
+    }
+
+    func clearHoverForInactiveScreen() {
+        if selection == nil && hoveredWindow != nil {
+            hoveredWindow = nil
+            needsDisplay = true
+        }
     }
 
     func clearSelectionSilently() {
@@ -1155,14 +1353,14 @@ private final class LiveRecordingSelectionView: NSView {
     func syncSelectionFromController(_ rect: ASRect?, forceWindowMode: Bool = false) {
         selection = rect
         windowPickerMode = forceWindowMode
-        if rect != nil {
+        if rect != nil && !forceWindowMode {
             hoveredWindow = nil
         }
         needsDisplay = true
     }
 
     private func resolveHoveredWindow(at pt: ASPoint) -> WindowSnapCandidate? {
-        guard windowPickerMode || windowSnapEnabled else { return nil }
+        guard windowPickerMode || windowSnapEnabled || isWindowTargetActive else { return nil }
         return WindowSnapResolver.resolveCandidate(
             at: pt,
             candidatesFrontToBack: windowCandidates,
@@ -1172,6 +1370,7 @@ private final class LiveRecordingSelectionView: NSView {
     }
 
     private func hitResizeHandle(at pt: ASPoint, in rect: ASRect) -> ResizeHandle? {
+        guard !isWindowTargetActive, controller?.isFullScreenSelection != true else { return nil }
         for h in ResizeHandle.allCases {
             if pt.distance(to: h.position(in: rect)) <= 9.0 {
                 return h
@@ -1183,7 +1382,7 @@ private final class LiveRecordingSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let activeRect = selection ?? hoveredWindow?.rect
-        let isWindowTarget = (controller?.selectedWindowID != nil) || (selection == nil && hoveredWindow != nil)
+        let isWindowTarget = isWindowTargetActive || (selection == nil && hoveredWindow != nil)
         let lang = controller?.appLanguage ?? L10n.current
 
         ctx.saveGState()
@@ -1200,6 +1399,23 @@ private final class LiveRecordingSelectionView: NSView {
             ctx.fill(bounds)
         }
         ctx.restoreGState()
+
+        if isWindowTargetActive,
+           selection != nil,
+           let hw = hoveredWindow,
+           hw.windowID != 0,
+           hw.windowID != controller?.selectedWindowID {
+            let hoverCG = hw.rect.cgRect
+            ctx.saveGState()
+            ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.55))
+            ctx.setLineWidth(2.4)
+            ctx.stroke(hoverCG.insetBy(dx: -1.5, dy: -1.5))
+            ctx.setStrokeColor(CGColor(srgbRed: 0.95, green: 0.26, blue: 0.26, alpha: 0.86))
+            ctx.setLineWidth(1.6)
+            ctx.setLineDash(phase: 0, lengths: [6, 4])
+            ctx.stroke(hoverCG.insetBy(dx: -0.75, dy: -0.75))
+            ctx.restoreGState()
+        }
 
         if let r = activeRect {
             let cgR = r.cgRect
@@ -1223,7 +1439,7 @@ private final class LiveRecordingSelectionView: NSView {
                 ctx.stroke(cgR.insetBy(dx: -0.5, dy: -0.5))
             }
 
-            if let sel = selection, controller?.isFullScreenSelection != true {
+            if let sel = selection, !isWindowTargetActive, controller?.isFullScreenSelection != true {
                 for h in ResizeHandle.allCases {
                     let p = h.position(in: sel).cgPoint
                     let handleRect = CGRect(x: p.x - 4.2, y: p.y - 4.2, width: 8.4, height: 8.4)
@@ -1297,8 +1513,8 @@ private final class LiveRecordingSelectionView: NSView {
         case .window:
             titleTag = L10n.tr("❐ 窗体录像模式", "❐ Window Recording", in: lang)
             guideText = L10n.tr(
-                "单击切换目标窗体（录制防遮挡） ·  双击或按 Enter 开录  ·  Tab 切换叠放窗口  ·  拖拽可改为区域框选",
-                "Click any window (occlusion-free)  ·  Double-click or Enter to record  ·  Tab cycles stacked windows  ·  Drag for custom area",
+                "移动悬停并单击切换目标窗体（防遮挡） ·  双击或按 Enter 开录  ·  Tab 切换叠放窗口  ·  按 Space 切换区域框选",
+                "Hover & click any window (occlusion-free)  ·  Double-click or Enter to record  ·  Tab cycles stacked windows  ·  Space: Area Mode",
                 in: lang
             )
         case .area:
@@ -1456,11 +1672,30 @@ private final class LiveRecordingSelectionView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         cursorPoint = pt
-        if selection == nil {
+
+        if let ctrl = controller, ctrl.selectionTopDown == nil {
+            if ctrl.selectedScreen != targetScreen {
+                let nextHover = resolveHoveredWindow(at: pt)
+                hoveredWindow = nextHover
+                window?.makeKeyAndOrderFront(nil)
+                window?.makeFirstResponder(self)
+                ctrl.activateHoveredScreen(targetScreen, hoveredCandidate: nextHover)
+                needsDisplay = true
+                updateCursor(at: pt)
+                return
+            } else if window?.isKeyWindow != true {
+                window?.makeKeyAndOrderFront(nil)
+                window?.makeFirstResponder(self)
+            }
+        }
+
+        if selection == nil || isWindowTargetActive {
             let nextHover = resolveHoveredWindow(at: pt)
             if nextHover != hoveredWindow {
                 hoveredWindow = nextHover
-                controller?.updateHoveredWindowPreview(on: targetScreen, candidate: nextHover)
+                if selection == nil {
+                    controller?.updateHoveredWindowPreview(on: targetScreen, candidate: nextHover)
+                }
                 needsDisplay = true
             }
         }
@@ -1473,15 +1708,20 @@ private final class LiveRecordingSelectionView: NSView {
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         cursorPoint = pt
 
-        // In dedicated `.window` mode, clicking a different window outside/inside switches to that window immediately!
-        if controller?.targetMode == .window {
-            if let sel = selection, event.clickCount == 2, sel.contains(pt) {
-                controller?.beginLiveRecording()
-                return
-            }
-            if let sel = selection, let h = hitResizeHandle(at: pt, in: sel) {
-                dragState = .resizing(handle: h, initialRect: sel)
-                return
+        // In dedicated `.window` mode (or when an isolated window is selected), allow click-switching windows without degrading to `.area`.
+        if isWindowTargetActive {
+            if event.clickCount == 2 {
+                if let cand = resolveHoveredWindow(at: pt) ?? hoveredWindow, cand.windowID != 0 {
+                    selection = cand.rect
+                    hoveredWindow = cand
+                    controller?.updateSelection(on: targetScreen, rect: cand.rect, isFullScreen: false, windowCandidate: cand)
+                    controller?.beginLiveRecording()
+                    return
+                }
+                if let sel = selection, sel.contains(pt) {
+                    controller?.beginLiveRecording()
+                    return
+                }
             }
             dragState = .creating(origin: pt, moved: false)
             return
@@ -1517,6 +1757,18 @@ private final class LiveRecordingSelectionView: NSView {
         case .none:
             break
         case .creating(let origin, _):
+            if isWindowTargetActive {
+                let nextHover = resolveHoveredWindow(at: pt)
+                if nextHover != hoveredWindow {
+                    hoveredWindow = nextHover
+                    if selection == nil {
+                        controller?.updateHoveredWindowPreview(on: targetScreen, candidate: nextHover)
+                    }
+                    needsDisplay = true
+                }
+                updateCursor(at: pt)
+                return
+            }
             let moved = origin.distance(to: pt) >= 4.0
             dragState = .creating(origin: origin, moved: moved)
             if moved {
@@ -1550,10 +1802,17 @@ private final class LiveRecordingSelectionView: NSView {
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         switch dragState {
         case .creating(_, let moved):
-            if !moved {
+            if isWindowTargetActive {
+                if let cand = resolveHoveredWindow(at: pt) ?? hoveredWindow, cand.windowID != 0 {
+                    selection = cand.rect
+                    hoveredWindow = cand
+                    controller?.updateSelection(on: targetScreen, rect: cand.rect, isFullScreen: false, windowCandidate: cand)
+                    needsDisplay = true
+                }
+            } else if !moved {
                 if let cand = hoveredWindow ?? resolveHoveredWindow(at: pt) {
                     selection = cand.rect
-                    hoveredWindow = nil
+                    hoveredWindow = cand
                     controller?.updateSelection(on: targetScreen, rect: cand.rect, isFullScreen: false, windowCandidate: cand)
                     needsDisplay = true
                 }
@@ -1613,15 +1872,19 @@ private final class LiveRecordingSelectionView: NSView {
             }
         case kVK_Delete, kVK_ForwardDelete:
             if selection != nil {
-                selection = nil
-                hoveredWindow = resolveHoveredWindow(at: cursorPoint)
-                controller?.updateSelection(on: targetScreen, rect: nil, isFullScreen: false, windowCandidate: nil)
-                needsDisplay = true
+                if controller?.targetMode == .window || controller?.selectedWindowID != nil {
+                    controller?.activateWindowTargetMode(on: targetScreen)
+                } else {
+                    selection = nil
+                    hoveredWindow = resolveHoveredWindow(at: cursorPoint)
+                    controller?.updateSelection(on: targetScreen, rect: nil, isFullScreen: false, windowCandidate: nil)
+                    needsDisplay = true
+                }
             }
         case kVK_ANSI_A where flags.contains(.command):
             controller?.selectFullScreen()
         case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
-            guard var sel = selection else { return }
+            guard !isWindowTargetActive, controller?.isFullScreenSelection != true, var sel = selection else { return }
             let step = shift ? 5.0 : 1.0
             if opt {
                 if kc == kVK_LeftArrow  { sel.width = max(16, sel.width - step) }
@@ -1644,12 +1907,20 @@ private final class LiveRecordingSelectionView: NSView {
 
     private func updateCursor(at pt: ASPoint) {
         guard window?.isVisible == true else { return }
+        if isWindowTargetActive {
+            if hoveredWindow != nil || (selection?.contains(pt) == true) {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            return
+        }
         if let sel = selection {
             if let h = hitResizeHandle(at: pt, in: sel) {
                 DirectionalResizeCursor.cursor(for: h).set()
                 return
             }
-            if sel.contains(pt) {
+            if sel.contains(pt) && controller?.isFullScreenSelection != true {
                 NSCursor.openHand.set()
                 return
             }
@@ -1908,19 +2179,30 @@ struct RecordingSetupBarView: View {
                 in: l
             ))
 
-            // Mouse Click Ripple Highlight toggle
+            // Mouse Click Ripple Highlight toggle (disabled in isolated window mode since single-window SCContentFilter excludes external overlays)
+            let isWindowModeTarget = (controller.targetMode == .window) || (controller.selectedWindowID != nil)
+            let clickHighlightActive = cfg.highlightClicks && !isWindowModeTarget
             Button {
                 controller.toggleHighlightClicks()
             } label: {
-                Image(systemName: cfg.highlightClicks ? "smallcircle.filled.circle" : "circle.dotted")
+                Image(systemName: clickHighlightActive ? "smallcircle.filled.circle" : "circle.dotted")
                     .font(.system(size: 11, weight: .medium))
             }
-            .buttonStyle(RecordingBarPillStyle(role: cfg.highlightClicks ? .activeThumb : .secondary, compact: true))
-            .help(L10n.tr(
-                cfg.highlightClicks ? "鼠标点击高亮：已开启" : "鼠标点击高亮：已关闭",
-                cfg.highlightClicks ? "Click Highlight: On" : "Click Highlight: Off",
-                in: l
-            ))
+            .buttonStyle(RecordingBarPillStyle(role: clickHighlightActive ? .activeThumb : .secondary, compact: true))
+            .disabled(isWindowModeTarget)
+            .help(
+                isWindowModeTarget
+                    ? L10n.tr(
+                        "独立窗体录制仅捕获目标单窗口，不包含外部点击波纹",
+                        "Window recording captures only the target window and excludes external click ripples",
+                        in: l
+                    )
+                    : L10n.tr(
+                        cfg.highlightClicks ? "鼠标点击高亮：已开启" : "鼠标点击高亮：已关闭",
+                        cfg.highlightClicks ? "Click Highlight: On" : "Click Highlight: Off",
+                        in: l
+                    )
+            )
 
             Rectangle()
                 .fill(p.cardBorder)

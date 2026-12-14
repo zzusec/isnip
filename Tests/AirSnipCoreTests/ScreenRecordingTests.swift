@@ -155,5 +155,93 @@ final class ScreenRecordingTests: XCTestCase {
         let firstCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
         XCTAssertEqual(firstCG.width, 48)
         XCTAssertEqual(firstCG.height, 32)
+
+        // Long stationary frame (> 5s) must be split across frames so total duration is preserved
+        let longURL = tempDir.appendingPathComponent("long_pause.gif")
+        try AnimatedGIFEncoder.encodeFrames(
+            [AnimatedGIFEncoder.Frame(image: firstCG, delaySeconds: 7.5)],
+            to: longURL,
+            loopCount: 0
+        )
+        let longSrc = try XCTUnwrap(CGImageSourceCreateWithURL(longURL as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(longSrc), 2)
+    }
+
+    func testInt24AndInt32MicrophoneExtractionAndDirectSystemDrain() throws {
+        // Verify 32-bit Signed Integer LPCM sample buffer decodes cleanly (USB audio interfaces)
+        let frameCount = 4
+        let int32Samples: [Int32] = [
+            Int32(1073741824), Int32(-1073741824), // +0.5, -0.5
+            Int32(536870912), Int32(-536870912),   // +0.25, -0.25
+            0, 0,
+            Int32(2147483647), Int32(-2147483648)  // +1.0, -1.0
+        ]
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        XCTAssertEqual(CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        ), noErr)
+        let byteLen = int32Samples.count * MemoryLayout<Int32>.size
+        var blockBuf: CMBlockBuffer?
+        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteLen,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteLen,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuf
+        ), noErr)
+        _ = int32Samples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuf!, offsetIntoDestination: 0, dataLength: byteLen)
+        }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sb: CMSampleBuffer?
+        XCTAssertEqual(CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuf,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDesc,
+            sampleCount: frameCount,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sb
+        ), noErr)
+        let decoded = try XCTUnwrap(StereoAudioRingMixer.extractInterleavedStereo48k(from: XCTUnwrap(sb)))
+        XCTAssertEqual(decoded.count, 8)
+        XCTAssertEqual(decoded[0], 0.5, accuracy: 1e-4)
+        XCTAssertEqual(decoded[1], -0.5, accuracy: 1e-4)
+        XCTAssertEqual(decoded[6], 1.0, accuracy: 1e-4)
+        XCTAssertEqual(decoded[7], -1.0, accuracy: 1e-4)
+
+        let mixer = StereoAudioRingMixer(maxBufferedSeconds: 0.1)
+        mixer.pushInterleavedStereo([0.5, -0.5, 0.25, -0.25])
+        let drained = mixer.drainBufferedSystemAudio(maxFrames: 2, systemGain: 1.0)
+        XCTAssertEqual(drained.count, 4)
+        XCTAssertEqual(drained[0], 0.5, accuracy: 1e-4)
+        XCTAssertEqual(mixer.bufferedFrameCount, 0)
     }
 }

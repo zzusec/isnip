@@ -468,6 +468,16 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
 }
 
 public enum KeyCodeLabels {
+    public static func isFunctionKey(_ keyCode: Int) -> Bool {
+        switch keyCode {
+        case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+             kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20:
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func name(for keyCode: Int) -> String {
         switch keyCode {
         case kVK_F1: return "F1"
@@ -482,6 +492,14 @@ public enum KeyCodeLabels {
         case kVK_F10: return "F10"
         case kVK_F11: return "F11"
         case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
         case kVK_ANSI_A: return "A"
         case kVK_ANSI_B: return "B"
         case kVK_ANSI_C: return "C"
@@ -519,12 +537,30 @@ public enum KeyCodeLabels {
         case kVK_ANSI_8: return "8"
         case kVK_ANSI_9: return "9"
         case kVK_Space: return "Space"
-        case kVK_Return: return "Enter"
+        case kVK_Return, kVK_ANSI_KeypadEnter: return "Enter"
         case kVK_Escape: return "Esc"
         case kVK_Tab: return "Tab"
+        case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_DownArrow: return "↓"
+        case kVK_UpArrow: return "↑"
+        case kVK_Home: return "Home"
+        case kVK_End: return "End"
+        case kVK_PageUp: return "PgUp"
+        case kVK_PageDown: return "PgDn"
         case kVK_ANSI_Minus: return "-"
         case kVK_ANSI_Equal: return "="
         case kVK_ANSI_Grave: return "`"
+        case kVK_ANSI_LeftBracket: return "["
+        case kVK_ANSI_RightBracket: return "]"
+        case kVK_ANSI_Backslash: return "\\"
+        case kVK_ANSI_Semicolon: return ";"
+        case kVK_ANSI_Quote: return "'"
+        case kVK_ANSI_Comma: return ","
+        case kVK_ANSI_Period: return "."
+        case kVK_ANSI_Slash: return "/"
         default: return "Key(\(keyCode))"
         }
     }
@@ -796,7 +832,7 @@ public enum PngCompressionQualityPreset: String, Codable, CaseIterable, Sendable
 
     public var qualityArgument: String? {
         switch self {
-        case .visuallyLossless: return nil
+        case .visuallyLossless: return "85-100"
         case .balanced: return "65-90"
         case .compact: return "45-75"
         }
@@ -1285,7 +1321,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         self.defaultLineWidth = resolvedLineWidth.isFinite ? max(1.0, min(32.0, resolvedLineWidth)) : d.defaultLineWidth
         self.defaultFillEnabled = try c.decodeIfPresent(Bool.self, forKey: .defaultFillEnabled) ?? d.defaultFillEnabled
         let rawBlur = try c.decodeIfPresent(Double.self, forKey: .defaultBlurRadius) ?? d.defaultBlurRadius
-        self.defaultBlurRadius = rawBlur.isFinite ? max(2.0, min(40.0, rawBlur)) : d.defaultBlurRadius
+        self.defaultBlurRadius = rawBlur.isFinite ? max(2.0, min(48.0, rawBlur)) : d.defaultBlurRadius
         let rawFontSize = try c.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? d.defaultFontSize
         self.defaultFontSize = rawFontSize.isFinite ? max(10.0, min(96.0, rawFontSize)) : d.defaultFontSize
         self.defaultFontFamily = try c.decodeIfPresent(String.self, forKey: .defaultFontFamily) ?? d.defaultFontFamily
@@ -1365,9 +1401,9 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         sanitized.pinMaxCount = max(1, min(50, sanitized.pinMaxCount))
         sanitized.longshotMaxHeight = max(2000, min(100000, sanitized.longshotMaxHeight))
         sanitized.defaultLineWidth = sanitized.defaultLineWidth.isFinite ? max(1.0, min(32.0, sanitized.defaultLineWidth)) : 2.0
-        sanitized.defaultBlurRadius = sanitized.defaultBlurRadius.isFinite ? max(2.0, min(40.0, sanitized.defaultBlurRadius)) : 12.0
-        sanitized.defaultFontSize = sanitized.defaultFontSize.isFinite ? max(10.0, min(96.0, sanitized.defaultFontSize)) : 22.0
-        sanitized.defaultNumberFontSize = sanitized.defaultNumberFontSize.isFinite ? max(10.0, min(72.0, sanitized.defaultNumberFontSize)) : 18.0
+        sanitized.defaultBlurRadius = sanitized.defaultBlurRadius.isFinite ? max(2.0, min(48.0, sanitized.defaultBlurRadius)) : 16.0
+        sanitized.defaultFontSize = sanitized.defaultFontSize.isFinite ? max(10.0, min(96.0, sanitized.defaultFontSize)) : 24.0
+        sanitized.defaultNumberFontSize = sanitized.defaultNumberFontSize.isFinite ? max(10.0, min(72.0, sanitized.defaultNumberFontSize)) : 20.0
         if let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            ((rawObj["styleDefaultsMigratedV2"] as? Bool) != true || (rawObj["hotkeyDefaultsMigratedV2"] as? Bool) != true) {
             try? sanitized.save(to: url)
@@ -1420,6 +1456,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
             (L10n.tr("长截图", "Longshot", in: l), hotkeys.longshot),
             (L10n.tr("录像", "Record", in: l), hotkeys.record),
             ("OCR", hotkeys.ocr),
+            (L10n.tr("贴图", "Pin", in: l), hotkeys.pin),
         ]
         for tool in AnnotationTool.allOrdered {
             overlayList.append((tool.shortLabel(in: l), toolKeys.binding(for: tool)))

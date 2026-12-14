@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import CoreGraphics
+import Darwin
 import ImageIO
 import QuartzCore
 import ScreenCaptureKit
@@ -180,8 +181,11 @@ public enum ScreenCaptureService {
     }
 
     /// Captures a single independent application window at 1:1 native Retina resolution with transparent rounded corners
-    /// and zero occlusion from overlapping windows or desktop wallpaper.
-    public static func captureSingleWindow(windowID: UInt32, fallbackScale: Double) async -> CGImage? {
+    /// and zero occlusion from overlapping windows or desktop wallpaper, returning both the image and effective capture scale.
+    public static func captureSingleWindowWithScale(
+        windowID: UInt32,
+        fallbackScale: Double = 2.0
+    ) async -> (image: CGImage, captureScale: Double)? {
         guard windowID != 0 else { return nil }
         do {
             let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -190,7 +194,7 @@ public enum ScreenCaptureService {
             }
             let filter = SCContentFilter(desktopIndependentWindow: scWin)
             let filterScale = Double(filter.pointPixelScale)
-            let scale = max(1.0, filterScale > 0.5 ? filterScale : fallbackScale)
+            let scale = max(1.0, filterScale > 0 ? filterScale : fallbackScale)
             let rect = filter.contentRect.width > 1 && filter.contentRect.height > 1 ? filter.contentRect : scWin.frame
             let cfg = SCStreamConfiguration()
             cfg.width = max(1, Int((rect.width * scale).rounded()))
@@ -199,10 +203,15 @@ public enum ScreenCaptureService {
             cfg.capturesAudio = false
             cfg.shouldBeOpaque = false
             cfg.ignoreShadowsSingleWindow = true
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            return (image: image, captureScale: scale)
         } catch {
             return nil
         }
+    }
+
+    public static func captureSingleWindow(windowID: UInt32, fallbackScale: Double = 2.0) async -> CGImage? {
+        await captureSingleWindowWithScale(windowID: windowID, fallbackScale: fallbackScale)?.image
     }
 
     /// Captures all connected displays in parallel at native physical pixel resolution.
@@ -405,6 +414,12 @@ public enum AccessibilityService {
     }
 }
 
+private struct OutputFileFingerprint: Equatable, Sendable {
+    let size: UInt64
+    let modificationDate: Date
+    let inode: UInt64
+}
+
 @MainActor
 public enum OutputService {
     public struct SaveOutcome: Sendable {
@@ -588,13 +603,73 @@ public enum OutputService {
         return candidate
     }
 
-    private nonisolated static func fileFingerprint(at url: URL) -> (size: Int, mtime: Date)? {
-        guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-              let size = vals.fileSize,
-              let mtime = vals.contentModificationDate else {
+    private nonisolated static func fileFingerprint(at url: URL) -> OutputFileFingerprint? {
+        let path = url.path
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let sizeNum = attrs[.size] as? NSNumber,
+              let mtime = attrs[.modificationDate] as? Date,
+              let inodeNum = attrs[.systemFileNumber] as? NSNumber else {
             return nil
         }
-        return (size, mtime)
+        return OutputFileFingerprint(
+            size: sizeNum.uint64Value,
+            modificationDate: mtime,
+            inode: inodeNum.uint64Value
+        )
+    }
+
+    /// Writes compressed PNG bytes into an existing file ONLY if the path still exists with the exact
+    /// expected `(size, modificationDate, inode)` fingerprint (no `O_CREAT`, so deleted files never resurrect).
+    private nonisolated static func writeCompressedPngIfUnmodified(
+        _ data: Data,
+        to url: URL,
+        expected: OutputFileFingerprint
+    ) -> OutputFileFingerprint? {
+        guard let beforeOpen = fileFingerprint(at: url), beforeOpen == expected else {
+            return nil
+        }
+        let fd = Darwin.open(url.path, O_WRONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        var shouldClose = true
+        defer {
+            if shouldClose {
+                Darwin.close(fd)
+            }
+        }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              UInt64(st.st_ino) == expected.inode,
+              UInt64(max(0, st.st_size)) == expected.size,
+              let afterOpen = fileFingerprint(at: url),
+              afterOpen == expected else {
+            return nil
+        }
+
+        let wroteAll = data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return data.isEmpty }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                offset += n
+            }
+            return true
+        }
+        guard wroteAll, Darwin.ftruncate(fd, off_t(data.count)) == 0 else {
+            return nil
+        }
+        shouldClose = false
+        guard Darwin.close(fd) == 0 else {
+            return nil
+        }
+        return fileFingerprint(at: url)
     }
 
     private static func writeEncodedImage(
@@ -613,23 +688,29 @@ public enum OutputService {
             let rawPngData = try ImageEncoder.encode(cgImage, format: .png, scale: effectiveScale)
             try rawPngData.write(to: url, options: .atomic)
             let savedURL = url
-            var expectedFingerprint = fileFingerprint(at: savedURL)
+            let initialFingerprint = fileFingerprint(at: savedURL)
 
             // Phase 1 & 2 in background: only overwrite if the user has not deleted or edited the file in the meantime.
             Task.detached(priority: .userInitiated) {
+                guard var expectedFingerprint = initialFingerprint else { return }
                 let stage1 = PngSmartCompressor.compress(
                     rawPngData,
                     quality: quality,
                     mode: .fastQuantizeOnly
                 )
                 if stage1.compressedBytes < rawPngData.count {
-                    guard let current = fileFingerprint(at: savedURL),
-                          let expected = expectedFingerprint,
-                          current.size == expected.size && current.mtime == expected.mtime else {
+                    guard let updated = writeCompressedPngIfUnmodified(
+                        stage1.data,
+                        to: savedURL,
+                        expected: expectedFingerprint
+                    ) else {
                         return
                     }
-                    try? stage1.data.write(to: savedURL, options: .atomic)
-                    expectedFingerprint = fileFingerprint(at: savedURL)
+                    expectedFingerprint = updated
+                } else {
+                    guard fileFingerprint(at: savedURL) == expectedFingerprint else {
+                        return
+                    }
                 }
                 let finalRes = PngSmartCompressor.optimizeWithOxipng(
                     stage1.data,
@@ -638,12 +719,17 @@ public enum OutputService {
                     oxipngMax: true
                 )
                 if finalRes.compressedBytes < stage1.compressedBytes {
-                    guard let current = fileFingerprint(at: savedURL),
-                          let expected = expectedFingerprint,
-                          current.size == expected.size && current.mtime == expected.mtime else {
+                    guard writeCompressedPngIfUnmodified(
+                        finalRes.data,
+                        to: savedURL,
+                        expected: expectedFingerprint
+                    ) != nil else {
                         return
                     }
-                    try? finalRes.data.write(to: savedURL, options: .atomic)
+                } else {
+                    guard fileFingerprint(at: savedURL) == expectedFingerprint else {
+                        return
+                    }
                 }
                 await MainActor.run {
                     onFinalCompressed?(savedURL, finalRes)
@@ -998,7 +1084,12 @@ public final class GlobalHotkeyManager {
     private var transientHandler: ((UInt32) -> Void)?
     private var mouseMonitor: Any?
     private var boundMouseActions: [MouseExtraButton: Action] = [:]
+    private var isSuspended: Bool = false
+    private var lastAppliedHotkeys: HotkeyConfig?
+    private var lastAppliedLanguage: AppLanguage = L10n.current
+    private var lastRegistrationFailures: [String] = []
     public var onTrigger: ((Action) -> Void)?
+    public var onRegistrationErrorsChanged: (([String]) -> Void)?
 
     nonisolated(unsafe) private static weak var sharedInstance: GlobalHotkeyManager?
     public static var shared: GlobalHotkeyManager? { sharedInstance }
@@ -1051,7 +1142,8 @@ public final class GlobalHotkeyManager {
                 } else if hkID.signature == GlobalHotkeyManager.globalSignature,
                           let action = Action(rawValue: hkID.id) {
                     Task { @MainActor in
-                        GlobalHotkeyManager.sharedInstance?.onTrigger?(action)
+                        guard let mgr = GlobalHotkeyManager.sharedInstance, !mgr.isSuspended else { return }
+                        mgr.onTrigger?(action)
                     }
                 }
             }
@@ -1098,9 +1190,25 @@ public final class GlobalHotkeyManager {
         transientHandler = nil
     }
 
+    public func setSuspended(_ suspended: Bool) {
+        guard isSuspended != suspended else { return }
+        isSuspended = suspended
+        if suspended {
+            unregisterAll()
+        } else if let hotkeys = lastAppliedHotkeys {
+            let errs = apply(hotkeys: hotkeys, lang: lastAppliedLanguage)
+            onRegistrationErrorsChanged?(errs)
+        }
+    }
+
     @discardableResult
     public func apply(hotkeys: HotkeyConfig, lang: AppLanguage = L10n.current) -> [String] {
+        lastAppliedHotkeys = hotkeys
+        lastAppliedLanguage = lang
         unregisterAll()
+        guard !isSuspended else {
+            return lastRegistrationFailures
+        }
         var failures: [String] = []
 
         let items: [(Action, String, HotkeyBinding)] = [
@@ -1116,14 +1224,23 @@ public final class GlobalHotkeyManager {
             (.pinBorderToggle, L10n.tr("贴图边框", "Pin Border", in: lang), hotkeys.pinBorderToggle),
         ]
 
-        let signature = OSType(0x4153_4E50) // 'ASNP'
+        var seenKeyBindings = Set<HotkeyBinding>()
+        var seenMouseButtons = Set<MouseExtraButton>()
+        let signature = Self.globalSignature
         for (action, title, binding) in items {
             if binding.isUnbound { continue }
             if let mb = binding.mouseButton {
+                guard seenMouseButtons.insert(mb).inserted else {
+                    continue
+                }
                 boundMouseActions[mb] = action
                 continue
             }
             guard let kc = binding.keyCode, (0...0xFFFF).contains(kc), let carbonKeyCode = UInt32(exactly: kc) else { continue }
+            let normalizedKey = HotkeyBinding(keyCode: kc, modifiers: binding.modifiers, mouseButton: nil)
+            guard seenKeyBindings.insert(normalizedKey).inserted else {
+                continue
+            }
             let hkID = EventHotKeyID(signature: signature, id: action.rawValue)
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(
@@ -1150,12 +1267,14 @@ public final class GlobalHotkeyManager {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .otherMouseDown) { [weak self] ev in
                 guard let btn = MouseExtraButton(rawValue: ev.buttonNumber) else { return }
                 Task { @MainActor in
-                    if let act = self?.boundMouseActions[btn] {
-                        self?.onTrigger?(act)
+                    guard let self, !self.isSuspended else { return }
+                    if let act = self.boundMouseActions[btn] {
+                        self.onTrigger?(act)
                     }
                 }
             }
         }
+        lastRegistrationFailures = failures
         return failures
     }
 
@@ -1320,6 +1439,11 @@ public enum UpdateChecker {
 
 @MainActor
 public enum ToastHUD {
+    public static var preferredAppearance: NSAppearance? {
+        didSet {
+            activeWindow?.appearance = preferredAppearance
+        }
+    }
     private static var activeWindow: NSPanel?
     private static var dismissTask: Task<Void, Never>?
     private static var activeActionTarget: ToastActionTarget?
@@ -1360,7 +1484,8 @@ public enum ToastHUD {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let screenFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
 
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let effectiveAppearance = preferredAppearance ?? NSApp.effectiveAppearance
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let bgColor = isDark
             ? NSColor(srgbRed: 0.110, green: 0.110, blue: 0.125, alpha: 0.98)
             : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.98)
@@ -1418,6 +1543,9 @@ public enum ToastHUD {
         panel.level = .statusBar
         panel.ignoresMouseEvents = !hasAction
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        if let preferredAppearance {
+            panel.appearance = preferredAppearance
+        }
 
         let cardView = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
         cardView.wantsLayer = true

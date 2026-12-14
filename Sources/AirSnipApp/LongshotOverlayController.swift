@@ -243,17 +243,9 @@ public final class LongshotSessionController: ObservableObject {
         let rightSpace = sFrame.maxX - vpAppKit.maxX
         let leftSpace = vpAppKit.minX - sFrame.minX
         let previewW: CGFloat = 156
-        let previewH = min(max(200, vpAppKit.height), sFrame.height - 80)
-        var previewX: CGFloat?
-        if rightSpace >= previewW + 20 {
-            previewX = vpAppKit.maxX + 12
-        } else if leftSpace >= previewW + 20 {
-            previewX = vpAppKit.minX - previewW - 12
-        }
-        if let px = previewX {
-            let pRect = NSRect(x: px, y: vpAppKit.minY, width: previewW, height: previewH)
+        if rightSpace >= previewW + 20 || leftSpace >= previewW + 20 {
             let pWin = NSPanel(
-                contentRect: pRect,
+                contentRect: NSRect(x: vpAppKit.minX, y: vpAppKit.minY, width: previewW, height: 200),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -267,27 +259,12 @@ public final class LongshotSessionController: ObservableObject {
             pWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             applyWindowTheme(to: pWin)
             pWin.contentView = NSHostingView(rootView: LongshotPreviewCard(controller: self))
-            pWin.orderFrontRegardless()
             self.previewWindow = pWin
         }
 
         // 3. Control bar window below (or above / cleanly inside bottom of) viewport, always respecting Dock & menu bar
-        let vis = screen.visibleFrame
-        let isEn = config.language.isEnglish
-        let barW = min(max(isEn ? 536 : 496, vis.width - 24), isEn ? 584 : 544)
-        let barH: CGFloat = 42
-        let barX = max(vis.minX + 12, min(vis.maxX - barW - 12, vpAppKit.midX - barW * 0.5))
-        let barY: CGFloat
-        if vpAppKit.minY - barH - 10 >= vis.minY + 6 {
-            barY = vpAppKit.minY - barH - 10
-        } else if vpAppKit.maxY + 10 + barH <= vis.maxY - 6 {
-            barY = vpAppKit.maxY + 10
-        } else {
-            barY = max(vis.minY + 14, vpAppKit.minY + 14)
-        }
-
         let cWin = ControlBarPanel(
-            contentRect: NSRect(x: barX, y: barY, width: barW, height: barH),
+            contentRect: NSRect(x: vpAppKit.minX, y: vpAppKit.minY, width: 520, height: 42),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -300,8 +277,52 @@ public final class LongshotSessionController: ObservableObject {
         cWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         applyWindowTheme(to: cWin)
         cWin.contentView = FirstMouseHostingView(rootView: LongshotControlBarView(controller: self))
-        cWin.orderFrontRegardless()
         self.controlWindow = cWin
+
+        positionAuxiliaryWindows()
+        previewWindow?.orderFrontRegardless()
+        cWin.orderFrontRegardless()
+    }
+
+    private func positionAuxiliaryWindows() {
+        let sFrame = screen.frame
+        let vis = screen.visibleFrame
+        let vpAppKit = NSRect(
+            x: sFrame.minX + CGFloat(viewportTopDown.minX),
+            y: sFrame.maxY - CGFloat(viewportTopDown.maxY),
+            width: CGFloat(viewportTopDown.width),
+            height: CGFloat(viewportTopDown.height)
+        )
+
+        if let pWin = previewWindow {
+            let rightSpace = sFrame.maxX - vpAppKit.maxX
+            let previewW: CGFloat = 156
+            let previewH = min(max(200, vpAppKit.height), max(120, vis.height - 16))
+            let previewX = (rightSpace >= previewW + 20)
+                ? (vpAppKit.maxX + 12)
+                : (vpAppKit.minX - previewW - 12)
+            var pRect = NSRect(x: previewX, y: vpAppKit.minY, width: previewW, height: previewH)
+            let minY = vis.minY + 8
+            let maxY = max(minY, vis.maxY - previewH - 8)
+            pRect.origin.y = min(max(pRect.origin.y, minY), maxY)
+            pWin.setFrame(pRect, display: true)
+        }
+
+        if let cWin = controlWindow {
+            let isEn = config.language.isEnglish
+            let barW = min(max(isEn ? 536 : 496, vis.width - 24), isEn ? 584 : 544)
+            let barH: CGFloat = 42
+            let barX = max(vis.minX + 12, min(vis.maxX - barW - 12, vpAppKit.midX - barW * 0.5))
+            let barY: CGFloat
+            if vpAppKit.minY - barH - 10 >= vis.minY + 6 {
+                barY = vpAppKit.minY - barH - 10
+            } else if vpAppKit.maxY + 10 + barH <= vis.maxY - 6 {
+                barY = vpAppKit.maxY + 10
+            } else {
+                barY = max(vis.minY + 14, vpAppKit.minY + 14)
+            }
+            cWin.setFrame(NSRect(x: barX, y: barY, width: barW, height: barH), display: true)
+        }
     }
 
     var appLanguage: AppLanguage { config.language }
@@ -315,8 +336,8 @@ public final class LongshotSessionController: ObservableObject {
     }
 
     private func installKeyMonitors() {
-        // 1. Register Carbon session hotkeys so `Space`, `Enter`, `Esc`, `⌘S`, `⌘C`, `⌘Z` are reliably intercepted
-        //    and consumed even when Chrome/Safari is focused (preventing browser PageDown / link click / Save Page As).
+        // 1. Register Carbon session hotkeys so `Space`, `Enter`, `Esc`, `T`, `⌘S`, `⌘C`, `⌘Z` are reliably intercepted
+        //    and consumed even when Chrome/Safari is focused (preventing browser PageDown / link click / typing leakage).
         let carbonSpecs: [(id: UInt32, keyCode: Int, modifiers: UInt32)] = [
             (101, kVK_Space, 0),
             (102, kVK_Return, 0),
@@ -329,6 +350,7 @@ public final class LongshotSessionController: ObservableObject {
             (109, kVK_ANSI_S, UInt32(cmdKey | optionKey)),
             (110, kVK_ANSI_C, UInt32(cmdKey)),
             (111, kVK_ANSI_Z, UInt32(cmdKey)),
+            (112, Int(UInt32(kVK_ANSI_T)), 0),
         ]
         let registeredIDs = GlobalHotkeyManager.shared?.registerTransientHotKeys(carbonSpecs) { [weak self] id in
             guard let self, !self.isStopped else { return }
@@ -339,6 +361,7 @@ public final class LongshotSessionController: ObservableObject {
             case 106: self.cancel()
             case 110: self.finishAndCopy()
             case 111: self.undoLastSegment()
+            case 112: self.finishAndOCR()
             default: break
             }
         } ?? []
@@ -381,7 +404,7 @@ public final class LongshotSessionController: ObservableObject {
                 if fromGlobalMonitor && flags.contains(.command) && registeredIDs.contains(110) { return false }
                 self.finishAndCopy()
                 return true
-            case kVK_ANSI_T where !cmdOrCtrl:
+            case kVK_ANSI_T where !anyMod && !fromGlobalMonitor:
                 self.finishAndOCR()
                 return true
             default:
@@ -476,19 +499,30 @@ public final class LongshotSessionController: ObservableObject {
                     // - Step 1+ (`segmentCount >= 1`): deduct exact `headerHeight + footerHeight` and advance ~78%–85% of the
                     //   scrollable body per jump (~1 full screen per step, keeping 15%–22% seam overlap for pixel-exact stitching).
                     let fixedHeaderFooterPt: Double
-                    if let c = self.canvas, self.segmentCount > 0 {
+                    if let c = self.canvas, (self.segmentCount > 0 || c.headerHeight > 0 || c.footerHeight > 0) {
                         fixedHeaderFooterPt = Double(c.headerHeight + c.footerHeight) / self.backingScale
                     } else {
                         fixedHeaderFooterPt = 0
                     }
                     let scrollableBodyPt = max(64.0, targetRect.height - fixedHeaderFooterPt)
                     let rawFraction = self.scrollSpeed.viewportStepFraction * self.adaptiveScale
-                    let effectiveFraction = (self.segmentCount == 0) ? min(0.58, rawFraction) : min(0.86, rawFraction)
+                    let effectiveFraction = (self.segmentCount == 0 && (self.canvas?.pendingUndoneRowGap ?? 0) == 0)
+                        ? min(0.58, rawFraction)
+                        : min(0.86, rawFraction)
                     let minSeamOverlapPt = max(48.0, scrollableBodyPt * 0.14)
                     let maxSafeStepPt = max(36.0, scrollableBodyPt - minSeamOverlapPt)
-                    let totalStepPt = max(36, Int(min(maxSafeStepPt, scrollableBodyPt * effectiveFraction).rounded()))
+                    let rawStepPt = max(36, Int(min(maxSafeStepPt, scrollableBodyPt * effectiveFraction).rounded()))
+                    let stepRows = max(9, Int((Double(rawStepPt) * self.backingScale).rounded()))
+                    let undoneGap = self.canvas?.pendingUndoneRowGap ?? 0
+                    let totalStepPt: Int
+                    if undoneGap > 0 {
+                        let adjustedRows = max(8, stepRows - min(stepRows - 8, undoneGap))
+                        totalStepPt = max(4, Int((Double(adjustedRows) / self.backingScale).rounded()))
+                    } else {
+                        totalStepPt = rawStepPt
+                    }
 
-                    let tickCount = max(3, Int(ceil(Double(totalStepPt) / 220.0)))
+                    let tickCount = max(1, min(totalStepPt, max(3, Int(ceil(Double(totalStepPt) / 220.0)))))
                     let baseTick = totalStepPt / tickCount
                     let remTicks = totalStepPt % tickCount
                     let scrollAnchor = AccessibilityService.globalCGPoint(
@@ -644,12 +678,13 @@ public final class LongshotSessionController: ObservableObject {
         guard !isFinalizing else { return }
         isFinalizing = true
         let hadLiveWindows = (borderWindow != nil || controlWindow != nil)
+        let skipFinalCapture = (canvas?.hasUndoneSinceLastAppend == true)
         let ownIDs = currentOwnWindowIDs()
 
         // Hide UI & unregister transient Carbon hotkeys in 0ms for instant user feedback
         stopAndCleanup()
 
-        guard hadLiveWindows else {
+        guard hadLiveWindows && !skipFinalCapture else {
             if let cg = exportCurrentCanvasCGImage() {
                 completion(cg)
             } else {

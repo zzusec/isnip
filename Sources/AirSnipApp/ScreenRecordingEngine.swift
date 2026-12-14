@@ -68,10 +68,13 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
     private var sessionStartPTS: CMTime = .invalid
     private var isPaused: Bool = false
     private var pauseBeganHostPTS: CMTime = .invalid
+    private var lastResumeHostPTS: CMTime = .invalid
     private var accumulatedPauseOffset: CMTime = .zero
     private var lastVideoPTS: CMTime = .invalid
     private var nextMinAudioPTS: CMTime = .invalid
+    private var lastMicSampleHostSeconds: Double?
     private var lastPixelBuffer: CVPixelBuffer?
+    private var hasUnwrittenPausedFrame: Bool = false
     private var appendedVideoFrameCount: Int = 0
     private var isFinalized: Bool = false
 
@@ -227,7 +230,33 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     }
                 }
                 self.pauseBeganHostPTS = .invalid
+                if hostPTS.isValid {
+                    self.lastResumeHostPTS = hostPTS
+                }
                 self.ringMixer.reset()
+
+                if self.hasUnwrittenPausedFrame,
+                   self.sessionStarted,
+                   self.assetWriter.status == .writing,
+                   let pb = self.lastPixelBuffer,
+                   hostPTS.isValid {
+                    let minStep = CMTime(value: 1, timescale: CMTimeScale(max(120, self.fps * 4)))
+                    var targetPTS = CMTimeSubtract(hostPTS, self.accumulatedPauseOffset)
+                    if self.lastVideoPTS.isValid && CMTimeCompare(targetPTS, CMTimeAdd(self.lastVideoPTS, minStep)) < 0 {
+                        targetPTS = CMTimeAdd(self.lastVideoPTS, minStep)
+                    }
+                    if targetPTS.timescale != 60000 {
+                        targetPTS = CMTimeConvertScale(targetPTS, timescale: 60000, method: .default)
+                    }
+                    if !self.lastVideoPTS.isValid || CMTimeCompare(targetPTS, self.lastVideoPTS) > 0 {
+                        if self.videoInput.isReadyForMoreMediaData,
+                           self.pixelBufferAdaptor.append(pb, withPresentationTime: targetPTS) {
+                            self.lastVideoPTS = targetPTS
+                            self.appendedVideoFrameCount += 1
+                            self.hasUnwrittenPausedFrame = false
+                        }
+                    }
+                }
             }
         }
     }
@@ -235,7 +264,19 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
     /// Appends a live video `CVPixelBuffer` at `hostPTS` (or refreshes heartbeat when `pixelBuffer == nil` on `.idle`).
     public func appendVideoFrame(pixelBuffer: CVPixelBuffer?, hostPTS: CMTime) {
         writerQueue.async { [weak self] in
-            guard let self, !self.isFinalized, !self.isPaused, hostPTS.isValid else { return }
+            guard let self, !self.isFinalized, hostPTS.isValid else { return }
+            if self.isPaused {
+                if let pb = pixelBuffer {
+                    if !self.pauseBeganHostPTS.isValid || CMTimeCompare(hostPTS, self.pauseBeganHostPTS) >= 0 {
+                        self.lastPixelBuffer = pb
+                        self.hasUnwrittenPausedFrame = true
+                    }
+                }
+                return
+            }
+            if self.lastResumeHostPTS.isValid && CMTimeCompare(hostPTS, self.lastResumeHostPTS) < 0 {
+                return
+            }
             guard self.assetWriter.status == .writing else { return }
 
             let adjustedPTS = CMTimeSubtract(hostPTS, self.accumulatedPauseOffset)
@@ -249,12 +290,16 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                 let minStep = CMTime(value: 1, timescale: CMTimeScale(max(120, self.fps * 4)))
                 var targetPTS = adjustedPTS
                 if self.lastVideoPTS.isValid && CMTimeCompare(targetPTS, CMTimeAdd(self.lastVideoPTS, minStep)) < 0 {
+                    self.lastPixelBuffer = pb
+                    self.hasUnwrittenPausedFrame = true
                     return
                 }
                 if targetPTS.timescale != 60000 {
                     targetPTS = CMTimeConvertScale(targetPTS, timescale: 60000, method: .default)
                 }
                 if self.lastVideoPTS.isValid && CMTimeCompare(targetPTS, self.lastVideoPTS) <= 0 {
+                    self.lastPixelBuffer = pb
+                    self.hasUnwrittenPausedFrame = true
                     return
                 }
                 self.lastPixelBuffer = pb
@@ -262,19 +307,25 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     if self.pixelBufferAdaptor.append(pb, withPresentationTime: targetPTS) {
                         self.lastVideoPTS = targetPTS
                         self.appendedVideoFrameCount += 1
+                        self.hasUnwrittenPausedFrame = false
+                    } else {
+                        self.hasUnwrittenPausedFrame = true
                     }
+                } else {
+                    self.hasUnwrittenPausedFrame = true
                 }
             } else if self.sessionStarted,
                       let lastPB = self.lastPixelBuffer,
                       self.lastVideoPTS.isValid {
-                // Static screen `.idle` tick: emit periodic heartbeat every >=0.5s so scrubbing & duration stay exact
+                // Static screen `.idle` tick: flush unwritten frame immediately or emit periodic >=0.5s heartbeat
                 let elapsed = CMTimeGetSeconds(CMTimeSubtract(adjustedPTS, self.lastVideoPTS))
-                if elapsed >= 0.5 && self.videoInput.isReadyForMoreMediaData {
+                if (self.hasUnwrittenPausedFrame || elapsed >= 0.5) && self.videoInput.isReadyForMoreMediaData {
                     let targetPTS = CMTimeConvertScale(adjustedPTS, timescale: 60000, method: .default)
                     if CMTimeCompare(targetPTS, self.lastVideoPTS) > 0,
                        self.pixelBufferAdaptor.append(lastPB, withPresentationTime: targetPTS) {
                         self.lastVideoPTS = targetPTS
                         self.appendedVideoFrameCount += 1
+                        self.hasUnwrittenPausedFrame = false
                     }
                 }
             }
@@ -283,17 +334,45 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
 
     public func appendSystemAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         writerQueue.async { [weak self] in
-            guard let self, !self.isFinalized, !self.isPaused else { return }
+            guard let self, !self.isFinalized, self.sessionStarted, !self.isPaused else { return }
+            let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            guard rawPTS.isValid else { return }
+            if self.lastResumeHostPTS.isValid && CMTimeCompare(rawPTS, self.lastResumeHostPTS) < 0 {
+                return
+            }
             switch self.audioMode {
             case .none, .microphoneOnly:
                 return
             case .mixedSystemAndMicrophone:
-                self.ringMixer.pushSystemAudioSampleBuffer(sampleBuffer)
+                guard let stereo = StereoAudioRingMixer.extractInterleavedStereo48k(from: sampleBuffer),
+                      !stereo.isEmpty else {
+                    return
+                }
+                self.ringMixer.pushInterleavedStereo(stereo)
+                let nowSec = CMTimeGetSeconds(rawPTS)
+                let micUnavailableOrStalled: Bool = {
+                    guard let lastMicSec = self.lastMicSampleHostSeconds else { return true }
+                    guard nowSec.isFinite else { return false }
+                    return (nowSec - lastMicSec) > 0.15
+                }()
+                if micUnavailableOrStalled,
+                   let aInput = self.audioInput,
+                   aInput.isReadyForMoreMediaData {
+                    let drained = self.ringMixer.drainBufferedSystemAudio()
+                    let drainedFrames = drained.count / 2
+                    if drainedFrames > 0 {
+                        let currentFrames = stereo.count / 2
+                        let backstepFrames = max(0, drainedFrames - currentFrames)
+                        let drainPTS = CMTimeSubtract(
+                            rawPTS,
+                            CMTime(value: CMTimeValue(backstepFrames), timescale: 48_000)
+                        )
+                        self.appendNormalizedStereo48k(drained, rawHostPTS: drainPTS, to: aInput)
+                    }
+                }
             case .systemOnly:
-                guard self.sessionStarted, let aInput = self.audioInput, aInput.isReadyForMoreMediaData else { return }
-                let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                guard rawPTS.isValid,
-                      let stereo = StereoAudioRingMixer.extractInterleavedStereo48k(from: sampleBuffer),
+                guard let aInput = self.audioInput, aInput.isReadyForMoreMediaData else { return }
+                guard let stereo = StereoAudioRingMixer.extractInterleavedStereo48k(from: sampleBuffer),
                       !stereo.isEmpty else {
                     return
                 }
@@ -304,14 +383,21 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
 
     public func appendMicrophoneSampleBuffer(_ sampleBuffer: CMSampleBuffer, convertedHostPTS: CMTime) {
         writerQueue.async { [weak self] in
-            guard let self, !self.isFinalized, !self.isPaused else { return }
+            guard let self, !self.isFinalized, convertedHostPTS.isValid else { return }
             guard self.audioMode == .microphoneOnly || self.audioMode == .mixedSystemAndMicrophone else { return }
-            guard self.sessionStarted, let aInput = self.audioInput, aInput.isReadyForMoreMediaData else { return }
-            guard convertedHostPTS.isValid,
-                  var stereo = StereoAudioRingMixer.extractInterleavedStereo48k(from: sampleBuffer),
+            guard var stereo = StereoAudioRingMixer.extractInterleavedStereo48k(from: sampleBuffer),
                   !stereo.isEmpty else {
                 return
             }
+            let hostSec = CMTimeGetSeconds(convertedHostPTS)
+            if hostSec.isFinite {
+                self.lastMicSampleHostSeconds = hostSec
+            }
+            guard self.sessionStarted, !self.isPaused else { return }
+            if self.lastResumeHostPTS.isValid && CMTimeCompare(convertedHostPTS, self.lastResumeHostPTS) < 0 {
+                return
+            }
+            guard let aInput = self.audioInput, aInput.isReadyForMoreMediaData else { return }
             if self.audioMode == .mixedSystemAndMicrophone {
                 self.ringMixer.mixIntoMicrophone(&stereo, systemGain: 0.85)
             }
@@ -326,20 +412,49 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
         hostPTS: CMTime
     ) {
         writerQueue.async { [weak self] in
-            guard let self, !self.isFinalized, !self.isPaused else { return }
-            if let sys = systemStereo {
+            guard let self, !self.isFinalized, self.sessionStarted, !self.isPaused, hostPTS.isValid else { return }
+            if self.lastResumeHostPTS.isValid && CMTimeCompare(hostPTS, self.lastResumeHostPTS) < 0 {
+                return
+            }
+            if let mic = micStereo, !mic.isEmpty {
+                let sec = CMTimeGetSeconds(hostPTS)
+                if sec.isFinite {
+                    self.lastMicSampleHostSeconds = sec
+                }
+            }
+            if let sys = systemStereo, !sys.isEmpty {
                 if self.audioMode == .mixedSystemAndMicrophone {
                     self.ringMixer.pushInterleavedStereo(sys)
+                    if micStereo == nil || micStereo?.isEmpty == true {
+                        let nowSec = CMTimeGetSeconds(hostPTS)
+                        let micStalled: Bool = {
+                            guard let lastMicSec = self.lastMicSampleHostSeconds else { return true }
+                            guard nowSec.isFinite else { return false }
+                            return (nowSec - lastMicSec) > 0.15
+                        }()
+                        if micStalled, let aInput = self.audioInput, aInput.isReadyForMoreMediaData {
+                            let drained = self.ringMixer.drainBufferedSystemAudio()
+                            let drainedFrames = drained.count / 2
+                            if drainedFrames > 0 {
+                                let currentFrames = sys.count / 2
+                                let backstepFrames = max(0, drainedFrames - currentFrames)
+                                let drainPTS = CMTimeSubtract(
+                                    hostPTS,
+                                    CMTime(value: CMTimeValue(backstepFrames), timescale: 48_000)
+                                )
+                                self.appendNormalizedStereo48k(drained, rawHostPTS: drainPTS, to: aInput)
+                            }
+                        }
+                    }
                 } else if self.audioMode == .systemOnly,
-                          self.sessionStarted,
                           let aInput = self.audioInput,
                           aInput.isReadyForMoreMediaData {
                     self.appendNormalizedStereo48k(sys, rawHostPTS: hostPTS, to: aInput)
                 }
             }
             if var mic = micStereo,
+               !mic.isEmpty,
                (self.audioMode == .microphoneOnly || self.audioMode == .mixedSystemAndMicrophone),
-               self.sessionStarted,
                let aInput = self.audioInput,
                aInput.isReadyForMoreMediaData {
                 if self.audioMode == .mixedSystemAndMicrophone {
@@ -355,7 +470,8 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
         rawHostPTS: CMTime,
         to aInput: AVAssetWriterInput
     ) {
-        let frameCount = stereo.count / 2
+        var samplesToWrite = stereo
+        var frameCount = samplesToWrite.count / 2
         guard frameCount > 0 else { return }
         var adjustedPTS = CMTimeSubtract(rawHostPTS, accumulatedPauseOffset)
         if CMTimeCompare(adjustedPTS, sessionStartPTS) < 0 {
@@ -363,13 +479,39 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
         }
         adjustedPTS = CMTimeConvertScale(adjustedPTS, timescale: 48_000, method: .default)
         if nextMinAudioPTS.isValid && CMTimeCompare(adjustedPTS, nextMinAudioPTS) < 0 {
-            // Prevent backward/overlapping audio timestamps; drop if severely stale (>0.25s behind)
             let lagSec = CMTimeGetSeconds(CMTimeSubtract(nextMinAudioPTS, adjustedPTS))
-            if lagSec > 0.25 { return }
+            if lagSec > 1.0 {
+                return
+            }
+            if lagSec > 0.12 && frameCount > 4 {
+                // Smoothly trim leading samples with a micro-crossfade to pull `nextMinAudioPTS` back to wall-clock PTS
+                // without periodic whole-packet drop pops (`lagSec > 0.25` sawtooth deadlock).
+                let targetLagFrames = Int(0.05 * StereoAudioRingMixer.targetSampleRate)
+                let lagFrames = max(0, Int((lagSec * StereoAudioRingMixer.targetSampleRate).rounded()))
+                let excessFrames = max(1, lagFrames - targetLagFrames)
+                let maxTrim = max(1, (lagSec > 0.30) ? (frameCount * 3 / 4) : (frameCount / 2))
+                let trimFrames = min(excessFrames, min(maxTrim, frameCount - 2))
+                if trimFrames > 0 {
+                    let remFrames = frameCount - trimFrames
+                    var trimmed = Array(samplesToWrite[(trimFrames * 2)..<(frameCount * 2)])
+                    let fadeFrames = min(32, remFrames)
+                    if fadeFrames > 1 {
+                        let startL = samplesToWrite[0]
+                        let startR = samplesToWrite[1]
+                        for i in 0..<fadeFrames {
+                            let alpha = Float(i) / Float(fadeFrames)
+                            trimmed[i * 2] = startL * (1.0 - alpha) + trimmed[i * 2] * alpha
+                            trimmed[i * 2 + 1] = startR * (1.0 - alpha) + trimmed[i * 2 + 1] * alpha
+                        }
+                    }
+                    samplesToWrite = trimmed
+                    frameCount = remFrames
+                }
+            }
             adjustedPTS = nextMinAudioPTS
         }
         guard let outSB = StereoAudioRingMixer.makeStereo48kSampleBuffer(
-            interleavedStereo: stereo,
+            interleavedStereo: samplesToWrite,
             presentationTimeStamp: adjustedPTS
         ) else {
             return
@@ -417,14 +559,19 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                         method: .default
                     )
                     let minFrameStep = CMTime(value: CMTimeValue(60000 / max(1, self.fps)), timescale: 60000)
-                    if self.appendedVideoFrameCount == 1 && CMTimeCompare(finalPTS, CMTimeAdd(self.lastVideoPTS, minFrameStep)) < 0 {
+                    if (self.appendedVideoFrameCount == 1 || self.hasUnwrittenPausedFrame)
+                        && CMTimeCompare(finalPTS, CMTimeAdd(self.lastVideoPTS, minFrameStep)) < 0 {
                         finalPTS = CMTimeAdd(self.lastVideoPTS, minFrameStep)
                     }
-                    if CMTimeCompare(finalPTS, CMTimeAdd(self.lastVideoPTS, CMTime(value: 1500, timescale: 60000))) >= 0,
+                    let minTailDelta = self.hasUnwrittenPausedFrame
+                        ? CMTime(value: 1, timescale: 60000)
+                        : CMTime(value: 1500, timescale: 60000)
+                    if CMTimeCompare(finalPTS, CMTimeAdd(self.lastVideoPTS, minTailDelta)) >= 0,
                        self.videoInput.isReadyForMoreMediaData {
                         if self.pixelBufferAdaptor.append(lastPB, withPresentationTime: finalPTS) {
                             self.lastVideoPTS = finalPTS
                             self.appendedVideoFrameCount += 1
+                            self.hasUnwrittenPausedFrame = false
                         }
                     }
                 }
@@ -536,8 +683,28 @@ public final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDele
             throw ScreenRecordingError.displayNotFound
         }
 
-        let matchedSCWindow: SCWindow? = target.windowID.flatMap { wid in
-            shareable.windows.first(where: { $0.windowID == wid })
+        let matchedSCWindow: SCWindow?
+        if let wantedWinID = target.windowID {
+            var candidate = shareable.windows.first(where: { $0.windowID == wantedWinID })
+            if candidate == nil {
+                let allShareable = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                candidate = allShareable?.windows.first(where: { $0.windowID == wantedWinID })
+            }
+            guard let scWin = candidate, scWin.isOnScreen else {
+                throw NSError(
+                    domain: "iSnip.ScreenRecording",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: L10n.tr(
+                            "目标录制窗口已关闭或最小化，请重新选择窗口",
+                            "The target window was closed or minimized. Please select a window again."
+                        )
+                    ]
+                )
+            }
+            matchedSCWindow = scWin
+        } else {
+            matchedSCWindow = nil
         }
         let isolatedWindow = (matchedSCWindow != nil)
         self.isIsolatedWindowCapture = isolatedWindow
@@ -555,6 +722,18 @@ public final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDele
             let rect = (winFilter.contentRect.width > 1 && winFilter.contentRect.height > 1)
                 ? winFilter.contentRect
                 : scWin.frame
+            guard rect.width >= 16 && rect.height >= 16 else {
+                throw NSError(
+                    domain: "iSnip.ScreenRecording",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: L10n.tr(
+                            "目标录制窗口已关闭或最小化，请重新选择窗口",
+                            "The target window was closed or minimized. Please select a window again."
+                        )
+                    ]
+                )
+            }
             sourcePointWidth = Double(rect.width)
             sourcePointHeight = Double(rect.height)
             filter = winFilter
@@ -595,6 +774,15 @@ public final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDele
                 if let input = try? AVCaptureDeviceInput(device: micDevice), session.canAddInput(input) {
                     session.addInput(input)
                     let audioOut = AVCaptureAudioDataOutput()
+                    audioOut.audioSettings = [
+                        AVFormatIDKey: kAudioFormatLinearPCM,
+                        AVSampleRateKey: StereoAudioRingMixer.targetSampleRate,
+                        AVNumberOfChannelsKey: StereoAudioRingMixer.channels,
+                        AVLinearPCMBitDepthKey: 32,
+                        AVLinearPCMIsFloatKey: true,
+                        AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsNonInterleaved: false,
+                    ]
                     if session.canAddOutput(audioOut) {
                         session.addOutput(audioOut)
                         session.commitConfiguration()

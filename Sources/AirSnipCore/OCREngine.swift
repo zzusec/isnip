@@ -41,14 +41,28 @@ public enum OCRLinesJoiner {
     public static func joinSegments(_ input: [OCRTextSegment]) -> String {
         let sorted = input.sorted { $0.centerY < $1.centerY }
         var rows: [[OCRTextSegment]] = []
+        var rowTops: [Double] = []
+        var rowBottoms: [Double] = []
 
         for seg in sorted {
-            if let lastRow = rows.last, let head = lastRow.first,
-               abs(seg.centerY - head.centerY) <= max(head.height, seg.height) * 0.5 {
-                rows[rows.count - 1].append(seg)
-            } else {
-                rows.append([seg])
+            if !rows.isEmpty {
+                let lastIdx = rows.count - 1
+                let rTop = rowTops[lastIdx]
+                let rBot = rowBottoms[lastIdx]
+                let rHeight = max(1.0, rBot - rTop)
+                let rCenter = (rTop + rBot) * 0.5
+                let overlap = min(rBot, seg.bottom) - max(rTop, seg.top)
+                let minH = max(1.0, min(rHeight, seg.height))
+                if abs(seg.centerY - rCenter) <= max(rHeight, seg.height) * 0.5 || overlap >= minH * 0.35 {
+                    rows[lastIdx].append(seg)
+                    rowTops[lastIdx] = min(rTop, seg.top)
+                    rowBottoms[lastIdx] = max(rBot, seg.bottom)
+                    continue
+                }
             }
+            rows.append([seg])
+            rowTops.append(seg.top)
+            rowBottoms.append(seg.bottom)
         }
 
         var output = ""
@@ -376,7 +390,8 @@ public enum LocalVisionOCR {
     public static func recognizeDetailed(
         cgImage: CGImage,
         languagePreference: String = "auto",
-        detectBarcodes: Bool = true
+        detectBarcodes: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> OCRRecognitionResult {
         // There cannot be legible text or a barcode in a one-/two-pixel-wide image. Vision throws
         // VNErrorInvalidImage for these inputs; return the normal empty result instead.
@@ -390,6 +405,9 @@ public enum LocalVisionOCR {
         let hasHorizontalSeams = tiles.contains { $0.minX > 0 }
 
         for (tileIndex, tile) in tiles.enumerated() {
+            if shouldCancel?() == true {
+                throw CancellationError()
+            }
             // Release Vision's intermediate images after every tile, not after the entire longshot.
             try autoreleasepool {
                 let image: CGImage
@@ -424,9 +442,16 @@ public enum LocalVisionOCR {
                         ))
                     }
                     if hasHorizontalSeams {
+                        let lineBox = observation.boundingBox
                         let fragments = textRanges(in: candidate.string).compactMap { range -> (String, CGRect)? in
                             guard let box = try? candidate.boundingBox(for: range) else { return nil }
-                            return (String(candidate.string[range]), box.boundingBox)
+                            let fragBox = CGRect(
+                                x: box.boundingBox.minX,
+                                y: lineBox.minY,
+                                width: box.boundingBox.width,
+                                height: lineBox.height
+                            )
+                            return (String(candidate.string[range]), fragBox)
                         }
                         if !fragments.isEmpty {
                             for (fragment, box) in fragments { append(fragment, box: box) }

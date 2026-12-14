@@ -291,6 +291,12 @@ public enum SmokeTestRunner {
             fputs("FAIL: Translation must preserve explicit source language and original text\n", stderr)
             return false
         }
+        guard !TextTranslationRequest.isSameTranslationLanguage("zh-Hant", "zh-Hans"),
+              TextTranslationRequest.isSameTranslationLanguage("zh-Hans", "zh-Hans"),
+              TextTranslationRequest(text: "繁體中文翻譯系統測試", sourceLanguage: "auto", targetLanguage: "zh-Hans").sourceLanguage == "zh-Hant" else {
+            fputs("FAIL: Traditional vs Simplified Chinese language distinction failed\n", stderr)
+            return false
+        }
         print("[translation] PASS: 中英混排、网址、路径、空文本和手选源语言")
         let clipboardCount = NSPasteboard.general.changeCount
         let previousWindows = Set(app.windows.map(\.windowNumber))
@@ -1271,9 +1277,9 @@ public enum SmokeTestRunner {
                     height: min(320, Double(sFrame.height) * 0.45)
                 )
                 let expectedIDs = [
-                    "tool.rect", "tool.ellipse", "tool.line", "tool.arrow", "tool.freehand",
+                    "tool.rect", "tool.ellipse", "tool.line", "tool.arrow", "tool.freehand", "tool.highlight",
                     "tool.blur", "tool.text", "tool.number", "tool.glow",
-                    "output.pin", "edit.undo", "output.ocr", "file.cancel",
+                    "output.pin", "edit.undo", "edit.redo", "output.ocr", "file.cancel",
                     "output.longshot", "output.record", "file.save", "file.copy"
                 ]
                 var toolbarExactMatch = false
@@ -1369,6 +1375,27 @@ public enum SmokeTestRunner {
                             && (tallBaked.height == tallH)
                     }
                     tallEditCoord.cancelSession()
+                }
+
+                AirSnipAppController.installStandardEditMainMenuIfNeeded()
+                guard let mainMenu = NSApp.mainMenu,
+                      mainMenu.items.contains(where: { $0.submenu?.title == "Edit" && ($0.submenu?.items.count ?? 0) >= 6 }) else {
+                    fputs("FAIL: Standard Edit mainMenu was not installed\n", stderr)
+                    return false
+                }
+
+                weak var weakPinPanel: NSWindow?
+                let leakCheckPins = PinManager()
+                autoreleasepool {
+                    let preCount = Set(NSApp.windows.map { ObjectIdentifier($0) })
+                    leakCheckPins.createPin(cgImage: baked, backingScale: 2.0, preferredScreenOriginAppKit: nil, config: defaultCfg)
+                    weakPinPanel = NSApp.windows.first { !preCount.contains(ObjectIdentifier($0)) && String(describing: type(of: $0)).contains("PinPanel") }
+                    leakCheckPins.closeAll()
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                guard leakCheckPins.count == 0, (weakPinPanel == nil || weakPinPanel?.isVisible == false && weakPinPanel?.contentView == nil) else {
+                    fputs("FAIL: PinManager did not cleanly tear down PinPanel after closeAll\n", stderr)
+                    return false
                 }
 
                 let menuCheckApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("menu-icon-check.json"))

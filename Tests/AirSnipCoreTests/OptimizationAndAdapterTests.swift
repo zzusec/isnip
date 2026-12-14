@@ -270,8 +270,49 @@ final class OptimizationAndAdapterTests: XCTestCase {
         try Data(extremeJSON.utf8).write(to: cfgURL)
         let loaded = AirSnipConfig.load(from: cfgURL)
         XCTAssertLessThanOrEqual(loaded.defaultLineWidth, 32.0)
-        XCTAssertLessThanOrEqual(loaded.defaultBlurRadius, 40.0)
+        XCTAssertLessThanOrEqual(loaded.defaultBlurRadius, 48.0)
         XCTAssertGreaterThanOrEqual(loaded.defaultFontSize, 10.0)
         XCTAssertGreaterThanOrEqual(loaded.defaultNumberFontSize, 10.0)
+
+        // Setting blur radius to 48 px (top of Settings slider) must survive save/reload without truncation.
+        var blur48 = AirSnipConfig()
+        blur48.defaultBlurRadius = 48.0
+        try blur48.save(to: cfgURL)
+        XCTAssertEqual(AirSnipConfig.load(from: cfgURL).defaultBlurRadius, 48.0)
+        XCTAssertEqual(PngCompressionQualityPreset.visuallyLossless.qualityArgument, "85-100")
+    }
+
+    func testAnnotationResizeDegenerateLinesNumberScaleSpotlightRingHitAndOCRJoinerPunctuation() {
+        let style = AnnotationStyle(color: RGBAColor(r: 255, g: 0, b: 0), lineWidth: 2)
+
+        // 1. Horizontal line resize must allow tilting/stretching instead of locking height to 0
+        var hLine = AnnotationObject(style: style, kind: .line(from: ASPoint(20, 50), to: ASPoint(120, 50)))
+        let oldLineBox = hLine.boundingBox
+        hLine.applyResize(from: oldLineBox, to: ASRect(x: 20, y: 50, width: 120, height: 40))
+        XCTAssertGreaterThan(hLine.boundingBox.height, 30)
+
+        // 2. Number badge without leader scales fontSize proportionally
+        var badge = AnnotationObject(style: style, kind: .number(center: ASPoint(100, 100), tip: ASPoint(100, 100), number: 1, fontSize: 20))
+        let oldBadgeBox = badge.boundingBox
+        badge.applyResize(from: oldBadgeBox, to: ASRect(x: oldBadgeBox.minX, y: oldBadgeBox.minY, width: oldBadgeBox.width * 1.6, height: oldBadgeBox.height * 1.6))
+        if case .number(_, _, _, let scaledFS) = badge.kind {
+            XCTAssertGreaterThan(scaledFS, 28)
+        } else {
+            XCTFail("Expected .number kind")
+        }
+
+        // 3. Spotlight (.glow) uses ring hit-testing so inner annotations remain clickable
+        let glow = AnnotationObject(style: style, kind: .glow(a: ASPoint(50, 50), b: ASPoint(250, 200), cornerRadius: 8))
+        XCTAssertFalse(glow.hitTestBody(ASPoint(150, 125)))
+        XCTAssertTrue(glow.hitTestBody(ASPoint(50, 125)))
+
+        // 4. OCRLinesJoiner keeps top quotes and bottom period on the same text row
+        let segments = [
+            OCRTextSegment(left: 10, top: 100, bottom: 110, words: ["“"]),
+            OCRTextSegment(left: 24, top: 100, bottom: 132, words: ["你好世界"]),
+            OCRTextSegment(left: 150, top: 122, bottom: 132, words: ["。"]),
+            OCRTextSegment(left: 164, top: 100, bottom: 110, words: ["”"])
+        ]
+        XCTAssertEqual(OCRLinesJoiner.joinSegments(segments), "“你好世界。”")
     }
 }

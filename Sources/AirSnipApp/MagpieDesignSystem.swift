@@ -440,6 +440,7 @@ public struct MagpieSegmentedPicker<Value: Hashable>: View {
 
 public struct MagpieMenuPicker<Value: Hashable>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
     let title: String
     let options: [(value: Value, label: String)]
     @Binding var selection: Value
@@ -468,6 +469,7 @@ public struct MagpieMenuPicker<Value: Hashable>: View {
     public var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let selectedIdx = options.firstIndex(where: { $0.value == selection }) ?? 0
+        let activeHover = isHovered && isEnabled
 
         HStack(spacing: 7) {
             Text(currentLabel)
@@ -484,25 +486,27 @@ public struct MagpieMenuPicker<Value: Hashable>: View {
         .frame(height: compact ? 26 : 29)
         .background(
             RoundedRectangle(cornerRadius: compact ? 6.5 : 7.5, style: .continuous)
-                .fill(isHovered ? p.segmentedTrack : p.cardBg)
+                .fill(activeHover ? p.segmentedTrack : p.cardBg)
         )
         .overlay(
             RoundedRectangle(cornerRadius: compact ? 6.5 : 7.5, style: .continuous)
-                .strokeBorder(isHovered ? p.focusBorder.opacity(0.6) : p.cardBorder, lineWidth: 1)
+                .strokeBorder(activeHover ? p.focusBorder.opacity(0.6) : p.cardBorder, lineWidth: 1)
         )
         .overlay(
             NSMenuTriggerOverlay(
                 labels: options.map(\.label),
                 selectedIndex: selectedIdx,
                 accessibilityTitle: title.isEmpty ? currentLabel : title,
+                isEnabled: isEnabled,
                 isHovered: $isHovered,
                 onSelect: { idx in
-                    guard options.indices.contains(idx) else { return }
+                    guard isEnabled, options.indices.contains(idx) else { return }
                     selection = options[idx].value
                 }
             )
         )
         .fixedSize(horizontal: true, vertical: false)
+        .opacity(isEnabled ? 1.0 : 0.48)
     }
 }
 
@@ -510,11 +514,13 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
     let labels: [String]
     let selectedIndex: Int
     let accessibilityTitle: String
+    let isEnabled: Bool
     @Binding var isHovered: Bool
     let onSelect: (Int) -> Void
 
     func makeNSView(context: Context) -> TriggerNSView {
         let v = TriggerNSView()
+        v.isEnabled = isEnabled
         v.onHoverChanged = { inside in
             isHovered = inside
         }
@@ -524,16 +530,19 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
     func updateNSView(_ nsView: TriggerNSView, context: Context) {
         nsView.labels = labels
         nsView.selectedIndex = selectedIndex
+        nsView.isEnabled = isEnabled
         nsView.onSelect = onSelect
         nsView.setAccessibilityLabel(accessibilityTitle)
+        nsView.setAccessibilityEnabled(isEnabled)
         nsView.onHoverChanged = { inside in
-            isHovered = inside
+            isHovered = inside && isEnabled
         }
     }
 
     final class TriggerNSView: NSView {
         var labels: [String] = []
         var selectedIndex: Int = 0
+        var isEnabled: Bool = true
         var onSelect: ((Int) -> Void)?
         var onHoverChanged: ((Bool) -> Void)?
         private var trackingAreaRef: NSTrackingArea?
@@ -563,6 +572,7 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
         }
 
         override func mouseEntered(with event: NSEvent) {
+            guard isEnabled else { return }
             onHoverChanged?(true)
         }
 
@@ -570,7 +580,8 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
             onHoverChanged?(false)
         }
 
-        override func mouseDown(with event: NSEvent) {
+        private func presentPopupMenu() {
+            guard isEnabled, !labels.isEmpty else { return }
             let menu = NSMenu()
             menu.font = NSFont.systemFont(ofSize: 12.5)
             for (idx, text) in labels.enumerated() {
@@ -584,7 +595,19 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
             onHoverChanged?(false)
         }
 
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled else { return }
+            presentPopupMenu()
+        }
+
+        override func accessibilityPerformPress() -> Bool {
+            guard isEnabled, !labels.isEmpty else { return false }
+            presentPopupMenu()
+            return true
+        }
+
         @objc private func handlePick(_ sender: NSMenuItem) {
+            guard isEnabled else { return }
             onSelect?(sender.tag)
         }
     }

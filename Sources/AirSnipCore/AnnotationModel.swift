@@ -510,17 +510,68 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             let ny = newBox.minY + ((p.y - oldBox.minY) / oh) * newBox.height
             return ASPoint(nx, ny)
         }
+        func mapSegmentEndpoints(_ p0: ASPoint, _ p1: ASPoint) -> (ASPoint, ASPoint) {
+            var np0 = mapPt(p0)
+            var np1 = mapPt(p1)
+            if oldBox.width < 1.0 && newBox.width >= 1.0 {
+                let leftMoved = abs(newBox.minX - oldBox.minX) > abs(newBox.maxX - oldBox.maxX)
+                if leftMoved {
+                    np0.x = newBox.maxX
+                    np1.x = newBox.minX
+                } else {
+                    np0.x = newBox.minX
+                    np1.x = newBox.maxX
+                }
+            }
+            if oldBox.height < 1.0 && newBox.height >= 1.0 {
+                let topMoved = abs(newBox.minY - oldBox.minY) > abs(newBox.maxY - oldBox.maxY)
+                if topMoved {
+                    np0.y = newBox.maxY
+                    np1.y = newBox.minY
+                } else {
+                    np0.y = newBox.minY
+                    np1.y = newBox.maxY
+                }
+            }
+            return (np0, np1)
+        }
         switch kind {
         case .rect(let a, let b, let r, let filled):
             kind = .rect(a: mapPt(a), b: mapPt(b), cornerRadius: r, filled: filled)
         case .arrow(let from, let c1, let c2, let to):
-            kind = .arrow(from: mapPt(from), c1: mapPt(c1), c2: mapPt(c2), to: mapPt(to))
+            let (nf, nt) = mapSegmentEndpoints(from, to)
+            let nc1: ASPoint
+            let nc2: ASPoint
+            if oldBox.width < 1.0 || oldBox.height < 1.0 {
+                nc1 = ASPoint(nf.x + (nt.x - nf.x) / 3.0, nf.y + (nt.y - nf.y) / 3.0)
+                nc2 = ASPoint(nf.x + (nt.x - nf.x) * 2.0 / 3.0, nf.y + (nt.y - nf.y) * 2.0 / 3.0)
+            } else {
+                nc1 = mapPt(c1)
+                nc2 = mapPt(c2)
+            }
+            kind = .arrow(from: nf, c1: nc1, c2: nc2, to: nt)
         case .text(_, let text, let fs, let ff, let bold, let italic, let mw, let mh):
             let safeFS = max(1.0, fs.isFinite ? fs : 22.0)
-            let ratio = max(0.3, newBox.height / oh)
+            let dH = abs(newBox.height - oldBox.height)
+            let dW = abs(newBox.width - oldBox.width)
+            let rawRatio = (dH >= dW * 0.25) ? (newBox.height / oh) : (newBox.width / ow)
+            let ratio = max(0.25, rawRatio)
             let newFS = max(10.0, min(96.0, safeFS * ratio))
             let scale = newFS / safeFS
-            kind = .text(pos: ASPoint(newBox.minX, newBox.minY), text: text, fontSize: newFS, fontFamily: ff, bold: bold, italic: italic, measuredWidth: mw * scale, measuredHeight: mh * scale)
+            let measured = AnnotationRenderer.measureText(
+                text,
+                fontFamily: ff,
+                fontSize: newFS,
+                bold: bold,
+                italic: italic
+            )
+            let outW = measured.width > 0 ? measured.width : mw * scale
+            let outH = measured.height > 0 ? measured.height : mh * scale
+            let pinRight = abs(newBox.maxX - oldBox.maxX) < 0.5 && abs(newBox.minX - oldBox.minX) >= 0.5
+            let pinBottom = abs(newBox.maxY - oldBox.maxY) < 0.5 && abs(newBox.minY - oldBox.minY) >= 0.5
+            let targetX = pinRight ? (oldBox.maxX - outW) : newBox.minX
+            let targetY = pinBottom ? (oldBox.maxY - outH) : newBox.minY
+            kind = .text(pos: ASPoint(targetX, targetY), text: text, fontSize: newFS, fontFamily: ff, bold: bold, italic: italic, measuredWidth: outW, measuredHeight: outH)
         case .highlight(let a, let b, let r):
             kind = .highlight(a: mapPt(a), b: mapPt(b), cornerRadius: r)
         case .blur(let a, let b, let br, let cr):
@@ -528,9 +579,17 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         case .glow(let a, let b, let r):
             kind = .glow(a: mapPt(a), b: mapPt(b), cornerRadius: r)
         case .number(let center, let tip, let n, let fs):
-            kind = .number(center: mapPt(center), tip: mapPt(tip), number: n, fontSize: fs)
+            let safeFS = max(10.0, fs.isFinite ? fs : 20.0)
+            let oldSpan = max(8.0, hypot(oldBox.width, oldBox.height))
+            let newSpan = max(8.0, hypot(newBox.width, newBox.height))
+            let newFS = max(12.0, min(64.0, safeFS * (newSpan / oldSpan)))
+            let hasLeader = center.distance(to: tip) > max(12.0, safeFS * 0.9) * 1.15
+            let newCenter = mapPt(center)
+            let newTip = hasLeader ? mapPt(tip) : newCenter
+            kind = .number(center: newCenter, tip: newTip, number: n, fontSize: newFS)
         case .line(let from, let to):
-            kind = .line(from: mapPt(from), to: mapPt(to))
+            let (nf, nt) = mapSegmentEndpoints(from, to)
+            kind = .line(from: nf, to: nt)
         case .ellipse(let a, let b, let filled):
             kind = .ellipse(a: mapPt(a), b: mapPt(b), filled: filled)
         case .freehand(let pts):
@@ -547,9 +606,14 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             let outer = box.insetBy(dx: -pad, dy: -pad)
             let inner = box.insetBy(dx: pad, dy: pad)
             return outer.contains(point) && (!inner.contains(point) || box.width <= pad * 2 || box.height <= pad * 2)
+        case .glow(let a, let b, _):
+            let box = ASRect.between(a, b)
+            let ringPad = max(6.0, tolerance)
+            let outer = box.insetBy(dx: -ringPad, dy: -ringPad)
+            let inner = box.insetBy(dx: ringPad, dy: ringPad)
+            return outer.contains(point) && (!inner.contains(point) || box.width <= ringPad * 2 || box.height <= ringPad * 2)
         case .highlight(let a, let b, _),
-             .blur(let a, let b, _, _),
-             .glow(let a, let b, _):
+             .blur(let a, let b, _, _):
             return ASRect.between(a, b).insetBy(dx: -3.0, dy: -3.0).contains(point)
         case .text:
             return boundingBox.insetBy(dx: -3.0, dy: -3.0).contains(point)
