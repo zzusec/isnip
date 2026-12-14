@@ -90,7 +90,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             case .longshotCapture:
                 self.triggerDirectLongshotCapture()
             case .recordCapture:
-                self.triggerScreenRecordingHotkey()
+                self.triggerScreenRecordingHotkey(initialTargetMode: .area)
+            case .windowRecordCapture:
+                self.triggerScreenRecordingHotkey(initialTargetMode: .window)
             case .ocrCapture:
                 self.triggerDirectOCRCapture()
             case .translateSelection:
@@ -318,6 +320,14 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         recItem.isEnabled = (activeRecordingSession == nil)
         menu.addItem(recItem)
 
+        let winRecTitle = L10n.tr("窗体录像", "Record Window", in: l)
+        let winRecItem = NSMenuItem(title: winRecTitle, action: #selector(menuWindowRecording), keyEquivalent: "")
+        applyMenuShortcut(config.hotkeys.windowRecordCapture, to: winRecItem, baseTitle: winRecTitle)
+        winRecItem.image = menuIcon("macwindow.badge.plus")
+        winRecItem.target = self
+        winRecItem.isEnabled = (activeRecordingSession == nil)
+        menu.addItem(winRecItem)
+
         let ocrTitle = L10n.tr("截图识字", "Capture & OCR", in: l)
         let ocrCapItem = NSMenuItem(title: ocrTitle, action: #selector(menuDirectOCRCapture), keyEquivalent: "")
         applyMenuShortcut(config.hotkeys.ocrCapture, to: ocrCapItem, baseTitle: ocrTitle)
@@ -400,7 +410,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         startScreenCaptureOverlay(mode: .directLongshotCapture, fromMenu: true)
     }
     @objc private func menuScreenRecording() {
-        triggerScreenRecording(fromMenu: true)
+        triggerScreenRecording(fromMenu: true, initialTargetMode: .area)
+    }
+    @objc private func menuWindowRecording() {
+        triggerScreenRecording(fromMenu: true, initialTargetMode: .window)
     }
     @objc private func menuStopRecording() {
         activeRecordingSession?.finishAndSave(forceDialog: NSEvent.modifierFlags.contains(.option))
@@ -554,22 +567,31 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         startScreenCaptureOverlay(mode: .directLongshotCapture)
     }
 
-    public func triggerScreenRecordingHotkey() {
+    public func triggerScreenRecordingHotkey(initialTargetMode: ScreenRecordingSessionController.TargetMode = .area) {
         if let rec = activeRecordingSession {
             switch rec.phase {
             case .recording, .paused:
                 rec.finishAndSave(forceDialog: false)
-            case .selecting, .countdown:
+            case .selecting:
+                if initialTargetMode == .window && rec.targetMode != .window {
+                    rec.setTargetMode(.window)
+                } else {
+                    rec.cancel()
+                }
+            case .countdown:
                 rec.cancel()
             default:
                 break
             }
             return
         }
-        triggerScreenRecording(fromMenu: false)
+        triggerScreenRecording(fromMenu: false, initialTargetMode: initialTargetMode)
     }
 
-    public func triggerScreenRecording(fromMenu: Bool = false) {
+    public func triggerScreenRecording(
+        fromMenu: Bool = false,
+        initialTargetMode: ScreenRecordingSessionController.TargetMode = .area
+    ) {
         guard activeRecordingSession == nil, activeLongshotSession == nil, !isCapturingSnapshots else { return }
         if let existing = activeCaptureSession {
             existing.cancelSession()
@@ -579,7 +601,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             guard let self, self.activeRecordingSession == nil else { return }
             let rec = self.makeRecordingSessionController()
             self.activeRecordingSession = rec
-            rec.startInteractiveSelection()
+            rec.startInteractiveSelection(initialTargetMode: initialTargetMode)
         }
         if fromMenu {
             Task { @MainActor in

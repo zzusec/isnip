@@ -986,6 +986,7 @@ public final class GlobalHotkeyManager {
         case translateSelection = 7
         case translateCapture = 8
         case recordCapture = 9
+        case windowRecordCapture = 10
     }
 
     private static let globalSignature = OSType(0x4153_4E50)    // 'ASNP'
@@ -1107,6 +1108,7 @@ public final class GlobalHotkeyManager {
             (.windowCapture, L10n.tr("窗体截图", "Capture Window", in: lang), hotkeys.windowCapture),
             (.longshotCapture, L10n.tr("页面长截图", "Scrolling Capture", in: lang), hotkeys.longshotCapture),
             (.recordCapture, L10n.tr("屏幕录像", "Record Screen", in: lang), hotkeys.recordCapture),
+            (.windowRecordCapture, L10n.tr("窗体录像", "Record Window", in: lang), hotkeys.windowRecordCapture),
             (.ocrCapture, L10n.tr("截图识字", "Capture & OCR", in: lang), hotkeys.ocrCapture),
             (.translateSelection, L10n.tr("划词翻译", "Translate Selection", in: lang), hotkeys.translateSelection),
             (.translateCapture, L10n.tr("截图翻译", "Capture & Translate", in: lang), hotkeys.translateCapture),

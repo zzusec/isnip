@@ -905,18 +905,23 @@ public enum SmokeTestRunner {
             print("[recording] PASS: 实机 \(fmt.displayName) 屏幕录像（开始 → 动画画面采集 → 暂停 → 继续 → 保存与剪贴板写入 → 覆盖层零残留）: \(fileURL.lastPathComponent) (\(byteSize) B)")
         }
 
-        // Verify interactive pre-record selection mode opens & cancels cleanly with zero residual windows
+        // Verify interactive pre-record selection mode (Area / Window / Full Screen switcher) opens & cancels cleanly with zero residual windows
         let beforeInteractive = Set(app.windows.map(\.windowNumber))
         let interactive = ScreenRecordingSessionController(config: AirSnipConfig())
         var interactiveCancelled = false
         interactive.onCancel = { interactiveCancelled = true }
-        interactive.startInteractiveSelection()
-        guard interactive.phase == .selecting else {
-            fputs("FAIL: Interactive recording selection failed to start\n", stderr)
+        interactive.startInteractiveSelection(initialTargetMode: .window)
+        guard interactive.phase == .selecting, interactive.targetMode == .window else {
+            fputs("FAIL: Interactive window recording selection failed to start in .window mode\n", stderr)
             return false
         }
-        interactive.selectFullScreen()
-        guard interactive.isFullScreenSelection, interactive.outputPixelWidth >= 640 else {
+        interactive.setTargetMode(.area)
+        guard interactive.targetMode == .area else {
+            interactive.cancel()
+            return false
+        }
+        interactive.setTargetMode(.fullScreen)
+        guard interactive.targetMode == .fullScreen, interactive.isFullScreenSelection, interactive.outputPixelWidth >= 640 else {
             fputs("FAIL: Full-screen selection dimension check failed\n", stderr)
             interactive.cancel()
             return false

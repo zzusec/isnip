@@ -188,12 +188,14 @@ public final class ScreenRecordingSessionController: ObservableObject {
     }
 
     @Published public private(set) var phase: Phase = .idle
+    @Published public private(set) var targetMode: TargetMode = .area
     @Published public private(set) var recordingConfig: RecordingConfig
     @Published public private(set) var selectedScreen: NSScreen?
     @Published public private(set) var selectionTopDown: ASRect?
     @Published public private(set) var isFullScreenSelection: Bool = false
     @Published public private(set) var selectedWindowID: UInt32?
     @Published public private(set) var selectedWindowOwnerName: String?
+    @Published public private(set) var hoveredWindowPreview: WindowSnapCandidate?
     @Published public private(set) var outputPixelWidth: Int = 0
     @Published public private(set) var outputPixelHeight: Int = 0
     @Published public private(set) var elapsedSeconds: TimeInterval = 0
@@ -243,11 +245,30 @@ public final class ScreenRecordingSessionController: ObservableObject {
         RecordingVideoSpec.formatDuration(elapsedSeconds)
     }
 
-    // MARK: - Entry Modes
+    /// Interactive live framing mode (`⌃V` or Menu "屏幕录像" / "窗体录像").
+    public enum TargetMode: String, CaseIterable, Equatable {
+        case area
+        case window
+        case fullScreen
 
-    /// Interactive live framing mode (`⌃V` or Menu "屏幕录像"): allows dragging region, clicking isolated windows, or full screen,
-    /// while configuring MP4/MOV/GIF, FPS, system audio, microphone, cursor & click highlights right on the floating Magpie bar.
-    public func startInteractiveSelection() {
+        public func title(in lang: AppLanguage) -> String {
+            switch self {
+            case .area: return lang.isEnglish ? "Area" : "区域"
+            case .window: return lang.isEnglish ? "Window" : "窗体"
+            case .fullScreen: return lang.isEnglish ? "Full" : "全屏"
+            }
+        }
+
+        public var symbolName: String {
+            switch self {
+            case .area: return "viewfinder"
+            case .window: return "macwindow"
+            case .fullScreen: return "display"
+            }
+        }
+    }
+
+    public func startInteractiveSelection(initialTargetMode: TargetMode = .area) {
         guard phase == .idle else { return }
         guard ScreenCaptureService.hasScreenCapturePermission() else {
             _ = ScreenCaptureService.requestScreenCapturePermissionIfNeeded()
@@ -265,6 +286,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
         }
 
         phase = .selecting
+        targetMode = initialTargetMode
         let primaryHeight = screens[0].frame.height
         let globalWindows = ScreenCaptureService.queryOnScreenWindowsGlobalTopDown()
         let mouseGlobal = NSEvent.mouseLocation
@@ -341,7 +363,16 @@ public final class ScreenRecordingSessionController: ObservableObject {
         }
 
         selectedScreen = initialScreen
-        refreshOutputDimensions()
+        if initialTargetMode == .window {
+            activateWindowTargetMode(on: initialScreen)
+        } else if initialTargetMode == .fullScreen {
+            selectFullScreen()
+        } else {
+            if let entry = selectionPanels.first(where: { $0.screen == initialScreen }) {
+                hoveredWindowPreview = entry.view.currentHoveredWindow
+            }
+            refreshOutputDimensions()
+        }
         setupPreRecordBarWindow(on: initialScreen)
 
         if let targetEntry = selectionPanels.first(where: { $0.screen == initialScreen }) ?? selectionPanels.first {
@@ -393,15 +424,94 @@ public final class ScreenRecordingSessionController: ObservableObject {
         if let cand = windowCandidate, cand.windowID != 0 {
             selectedWindowID = cand.windowID
             selectedWindowOwnerName = cand.ownerName
+            hoveredWindowPreview = nil
+            targetMode = .window
         } else {
             selectedWindowID = nil
             selectedWindowOwnerName = nil
+            if isFullScreen {
+                targetMode = .fullScreen
+            } else if rect != nil {
+                targetMode = .area
+            }
         }
         for entry in selectionPanels where entry.screen != screen {
             entry.view.clearSelectionSilently()
         }
         for entry in selectionPanels where entry.screen == screen {
-            entry.view.syncSelectionFromController(rect)
+            entry.view.syncSelectionFromController(rect, forceWindowMode: targetMode == .window)
+        }
+        refreshOutputDimensions()
+        repositionSetupBarWindow()
+    }
+
+    public func updateHoveredWindowPreview(on screen: NSScreen, candidate: WindowSnapCandidate?) {
+        if selectedScreen == nil || selectedScreen == screen {
+            hoveredWindowPreview = candidate
+            if selectionTopDown == nil {
+                refreshOutputDimensions()
+            }
+        }
+    }
+
+    public func setTargetMode(_ mode: TargetMode) {
+        switch mode {
+        case .area:
+            targetMode = .area
+            selectedWindowID = nil
+            selectedWindowOwnerName = nil
+            isFullScreenSelection = false
+            selectionTopDown = nil
+            for entry in selectionPanels {
+                entry.view.setPureWindowPickerMode(false)
+                entry.view.clearSelectionSilently()
+            }
+            if let screen = selectedScreen,
+               let entry = selectionPanels.first(where: { $0.screen == screen }) {
+                hoveredWindowPreview = entry.view.currentHoveredWindow
+            }
+            refreshOutputDimensions()
+            repositionSetupBarWindow()
+
+        case .window:
+            let targetScr = selectedScreen
+                ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            if let targetScr {
+                activateWindowTargetMode(on: targetScr)
+            }
+
+        case .fullScreen:
+            selectFullScreen()
+        }
+    }
+
+    fileprivate func activateWindowTargetMode(on screen: NSScreen) {
+        targetMode = .window
+        selectedScreen = screen
+        isFullScreenSelection = false
+        for entry in selectionPanels {
+            entry.view.setPureWindowPickerMode(true)
+            if entry.screen != screen {
+                entry.view.clearSelectionSilently()
+            }
+        }
+        // Automatically lock onto the hovered window or frontmost window on `screen` so Window Recording is immediately visible!
+        if let entry = selectionPanels.first(where: { $0.screen == screen }),
+           let cand = entry.view.currentHoveredWindow ?? entry.view.frontmostWindowCandidate {
+            selectionTopDown = cand.rect
+            selectedWindowID = cand.windowID
+            selectedWindowOwnerName = cand.ownerName
+            hoveredWindowPreview = nil
+            entry.view.syncSelectionFromController(cand.rect, forceWindowMode: true)
+        } else {
+            selectionTopDown = nil
+            selectedWindowID = nil
+            selectedWindowOwnerName = nil
+            for entry in selectionPanels where entry.screen == screen {
+                entry.view.clearSelectionSilently()
+            }
         }
         refreshOutputDimensions()
         repositionSetupBarWindow()
@@ -413,6 +523,10 @@ public final class ScreenRecordingSessionController: ObservableObject {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         guard let screen = targetScreen else { return }
+        targetMode = .fullScreen
+        for entry in selectionPanels {
+            entry.view.setPureWindowPickerMode(false)
+        }
         let full = ASRect(x: 0, y: 0, width: Double(screen.frame.width), height: Double(screen.frame.height))
         updateSelection(on: screen, rect: full, isFullScreen: true, windowCandidate: nil)
     }
@@ -454,12 +568,14 @@ public final class ScreenRecordingSessionController: ObservableObject {
     private func refreshOutputDimensions() {
         let screen = selectedScreen ?? NSScreen.main ?? NSScreen.screens.first
         let scale = max(1.0, Double(screen?.backingScaleFactor ?? 2.0))
-        let rect = selectionTopDown ?? ASRect(
-            x: 0,
-            y: 0,
-            width: Double(screen?.frame.width ?? 1440),
-            height: Double(screen?.frame.height ?? 900)
-        )
+        let rect = selectionTopDown
+            ?? hoveredWindowPreview?.rect
+            ?? ASRect(
+                x: 0,
+                y: 0,
+                width: Double(screen?.frame.width ?? 1440),
+                height: Double(screen?.frame.height ?? 900)
+            )
         let dims = RecordingVideoSpec.evenPixelDimensions(
             pointWidth: rect.width,
             pointHeight: rect.height,
@@ -471,7 +587,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
     }
 
     private var desiredSetupBarWidth: CGFloat {
-        appLanguage.isEnglish ? 684 : 644
+        appLanguage.isEnglish ? 696 : 656
     }
 
     private func setupPreRecordBarWindow(on screen: NSScreen) {
@@ -575,12 +691,18 @@ public final class ScreenRecordingSessionController: ObservableObject {
         let fullRect = ASRect(x: 0, y: 0, width: Double(screen.frame.width), height: Double(screen.frame.height))
         let region: ASRect
         let fullScreen: Bool
-        let targetWinID = selectedWindowID
+        var targetWinID = selectedWindowID
 
         if let sel = selectionTopDown, sel.width >= 16 && sel.height >= 16 {
             region = sel.clampedToBounds(width: fullRect.width, height: fullRect.height)
             fullScreen = (targetWinID == nil) && (isFullScreenSelection
                 || (abs(region.width - fullRect.width) < 2.0 && abs(region.height - fullRect.height) < 2.0))
+        } else if targetMode == .window, let hovered = hoveredWindowPreview, hovered.windowID != 0 {
+            region = hovered.rect.clampedToBounds(width: fullRect.width, height: fullRect.height)
+            targetWinID = hovered.windowID
+            selectedWindowID = hovered.windowID
+            selectedWindowOwnerName = hovered.ownerName
+            fullScreen = false
         } else {
             region = fullRect
             fullScreen = true
@@ -1012,13 +1134,27 @@ private final class LiveRecordingSelectionView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func clearSelectionSilently() {
-        selection = nil
+    var currentHoveredWindow: WindowSnapCandidate? { hoveredWindow }
+    var frontmostWindowCandidate: WindowSnapCandidate? { windowCandidates.first(where: { $0.windowID != 0 }) }
+
+    func setPureWindowPickerMode(_ enabled: Bool) {
+        windowPickerMode = enabled
+        windowDepthIndex = 0
+        if enabled && selection == nil {
+            hoveredWindow = resolveHoveredWindow(at: cursorPoint) ?? frontmostWindowCandidate
+        }
         needsDisplay = true
     }
 
-    func syncSelectionFromController(_ rect: ASRect?) {
+    func clearSelectionSilently() {
+        selection = nil
+        hoveredWindow = resolveHoveredWindow(at: cursorPoint)
+        needsDisplay = true
+    }
+
+    func syncSelectionFromController(_ rect: ASRect?, forceWindowMode: Bool = false) {
         selection = rect
+        windowPickerMode = forceWindowMode
         if rect != nil {
             hoveredWindow = nil
         }
@@ -1047,6 +1183,8 @@ private final class LiveRecordingSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let activeRect = selection ?? hoveredWindow?.rect
+        let isWindowTarget = (controller?.selectedWindowID != nil) || (selection == nil && hoveredWindow != nil)
+        let lang = controller?.appLanguage ?? L10n.current
 
         ctx.saveGState()
         if let r = activeRect {
@@ -1055,85 +1193,264 @@ private final class LiveRecordingSelectionView: NSView {
             path.addRect(r.cgRect)
             ctx.addPath(path)
             ctx.clip(using: .evenOdd)
-            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.32))
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.34))
             ctx.fill(bounds)
         } else {
-            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.22))
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.24))
             ctx.fill(bounds)
         }
         ctx.restoreGState()
 
-        guard let r = activeRect else { return }
-        let cgR = r.cgRect
+        if let r = activeRect {
+            let cgR = r.cgRect
 
-        ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.72))
-        ctx.setLineWidth(2.0)
-        ctx.stroke(cgR.insetBy(dx: -1.5, dy: -1.5))
+            if isWindowTarget {
+                // Distinct coral-red + crisp white dual-contrast frame for Window Recording targets
+                ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.72))
+                ctx.setLineWidth(2.4)
+                ctx.stroke(cgR.insetBy(dx: -2.0, dy: -2.0))
 
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.96))
-        ctx.setLineWidth(1.5)
-        ctx.stroke(cgR.insetBy(dx: -0.5, dy: -0.5))
+                ctx.setStrokeColor(CGColor(srgbRed: 0.95, green: 0.26, blue: 0.26, alpha: 0.96))
+                ctx.setLineWidth(2.0)
+                ctx.stroke(cgR.insetBy(dx: -0.75, dy: -0.75))
+            } else {
+                ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.72))
+                ctx.setLineWidth(2.0)
+                ctx.stroke(cgR.insetBy(dx: -1.5, dy: -1.5))
 
-        if let sel = selection {
-            for h in ResizeHandle.allCases {
-                let p = h.position(in: sel).cgPoint
-                let handleRect = CGRect(x: p.x - 4.2, y: p.y - 4.2, width: 8.4, height: 8.4)
-                ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-                ctx.fillEllipse(in: handleRect)
-                ctx.setStrokeColor(CGColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.92))
-                ctx.setLineWidth(1.4)
-                ctx.strokeEllipse(in: handleRect)
+                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.96))
+                ctx.setLineWidth(1.5)
+                ctx.stroke(cgR.insetBy(dx: -0.5, dy: -0.5))
+            }
+
+            if let sel = selection, controller?.isFullScreenSelection != true {
+                for h in ResizeHandle.allCases {
+                    let p = h.position(in: sel).cgPoint
+                    let handleRect = CGRect(x: p.x - 4.2, y: p.y - 4.2, width: 8.4, height: 8.4)
+                    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+                    ctx.fillEllipse(in: handleRect)
+                    ctx.setStrokeColor(CGColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.92))
+                    ctx.setLineWidth(1.4)
+                    ctx.strokeEllipse(in: handleRect)
+                }
+            }
+
+            let scale = Double(targetScreen.backingScaleFactor)
+            let dims = RecordingVideoSpec.evenPixelDimensions(pointWidth: r.width, pointHeight: r.height, scale: scale)
+
+            if let lockedWinID = controller?.selectedWindowID, lockedWinID != 0 {
+                let owner = (controller?.selectedWindowOwnerName).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? L10n.tr("当前窗口", "Window", in: lang)
+                let mainText = "\(owner) · \(dims.width) × \(dims.height)"
+                let hintText = L10n.tr("✓ 已锁定独立窗体（防遮挡）· Enter 开录", "✓ Window locked (occlusion-free) · Enter to record", in: lang)
+                drawTargetCalloutPill(
+                    in: ctx,
+                    badgeTag: L10n.tr("窗体录像", "WINDOW", in: lang),
+                    mainText: mainText,
+                    hintText: hintText,
+                    aboveRect: cgR
+                )
+            } else if selection == nil, let hw = hoveredWindow {
+                let owner = hw.ownerName.isEmpty ? L10n.tr("应用窗口", "App Window", in: lang) : hw.ownerName
+                let titleSuffix: String = {
+                    let t = hw.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !t.isEmpty, t != owner else { return "" }
+                    let clipped = t.count > 18 ? String(t.prefix(18)) + "…" : t
+                    return " (\(clipped))"
+                }()
+                let mainText = "\(owner)\(titleSuffix) · \(dims.width) × \(dims.height)"
+                let hintText = L10n.tr("单击选定窗体 · 双击直接开录", "Click to lock · Double-click to record", in: lang)
+                drawTargetCalloutPill(
+                    in: ctx,
+                    badgeTag: L10n.tr("窗体录像", "WINDOW", in: lang),
+                    mainText: mainText,
+                    hintText: hintText,
+                    aboveRect: cgR
+                )
+            } else if controller?.isFullScreenSelection == true {
+                drawTargetCalloutPill(
+                    in: ctx,
+                    badgeTag: L10n.tr("全屏录像", "FULL", in: lang),
+                    mainText: "\(dims.width) × \(dims.height)",
+                    hintText: L10n.tr("Enter 开录 · 按 Space 可切换窗体录像", "Enter to record · Press Space for Window Mode", in: lang),
+                    aboveRect: cgR
+                )
+            } else {
+                drawTargetCalloutPill(
+                    in: ctx,
+                    badgeTag: L10n.tr("区域录像", "AREA", in: lang),
+                    mainText: "\(dims.width) × \(dims.height)",
+                    hintText: L10n.tr("拖动控制柄调整 · Enter 开录", "Drag handles to resize · Enter to record", in: lang),
+                    aboveRect: cgR
+                )
             }
         }
 
-        let scale = Double(targetScreen.backingScaleFactor)
-        let dims = RecordingVideoSpec.evenPixelDimensions(pointWidth: r.width, pointHeight: r.height, scale: scale)
-        let badgeText: String
-        if let lockedWinName = controller?.selectedWindowOwnerName,
-           !lockedWinName.isEmpty,
-           controller?.selectedWindowID != nil {
-            badgeText = "\(lockedWinName) · \(dims.width) × \(dims.height)"
-        } else if selection == nil, let hw = hoveredWindow, !hw.ownerName.isEmpty {
-            badgeText = "\(hw.ownerName) · \(dims.width) × \(dims.height)"
-        } else {
-            badgeText = "\(dims.width) × \(dims.height)"
-        }
-        drawDimensionsPill(in: ctx, text: badgeText, aboveRect: cgR)
+        drawTopGuideBanner(in: ctx, lang: lang)
     }
 
-    private func drawDimensionsPill(in ctx: CGContext, text: String, aboveRect rect: CGRect) {
-        let font = OverlayCanvasView.magnifierFont
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.white
+    private func drawTopGuideBanner(in ctx: CGContext, lang: AppLanguage) {
+        let mode = controller?.targetMode ?? .area
+        let titleTag: String
+        let guideText: String
+        switch mode {
+        case .window:
+            titleTag = L10n.tr("❐ 窗体录像模式", "❐ Window Recording", in: lang)
+            guideText = L10n.tr(
+                "单击切换目标窗体（录制防遮挡） ·  双击或按 Enter 开录  ·  Tab 切换叠放窗口  ·  拖拽可改为区域框选",
+                "Click any window (occlusion-free)  ·  Double-click or Enter to record  ·  Tab cycles stacked windows  ·  Drag for custom area",
+                in: lang
+            )
+        case .area:
+            titleTag = L10n.tr("屏幕与窗体录像", "Screen & Window Record", in: lang)
+            guideText = L10n.tr(
+                "拖拽框选区域  ·  单击任意窗口即可「窗体录像」  ·  按 Space 切换窗体模式  ·  Tab 切换下层叠放窗口",
+                "Drag for custom area  ·  Click any window for Window Recording  ·  Space: Window Mode  ·  Tab: Cycle stacked windows",
+                in: lang
+            )
+        case .fullScreen:
+            titleTag = L10n.tr("⛶ 全屏录像模式", "⛶ Full Screen Recording", in: lang)
+            guideText = L10n.tr(
+                "按 Enter 开录全屏  ·  按 Space 或点击下方「窗体」可切换独立窗体录像",
+                "Press Enter to record full screen  ·  Press Space or click 'Window' below for Window Recording",
+                in: lang
+            )
+        }
+
+        let tagFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+        let bodyFont = NSFont.systemFont(ofSize: 12.0, weight: .medium)
+        let tagAttrs: [NSAttributedString.Key: Any] = [.font: tagFont, .foregroundColor: NSColor.white]
+        let bodyAttrs: [NSAttributedString.Key: Any] = [
+            .font: bodyFont,
+            .foregroundColor: NSColor(srgbRed: 0.93, green: 0.93, blue: 0.95, alpha: 1.0)
         ]
-        let nsText = text as NSString
-        let textSize = nsText.size(withAttributes: attrs)
-        let padX: CGFloat = 8
-        let pillW = ceil(textSize.width + padX * 2 + 12)
-        let pillH: CGFloat = 22
-        let pillX = max(8, min(bounds.width - pillW - 8, rect.minX))
-        let pillY = (rect.minY - pillH - 6 >= 6) ? (rect.minY - pillH - 6) : (rect.minY + 6)
-        let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+
+        let nsTag = titleTag as NSString
+        let nsBody = guideText as NSString
+        let tagSize = nsTag.size(withAttributes: tagAttrs)
+        let bodySize = nsBody.size(withAttributes: bodyAttrs)
+
+        let tagPillW = ceil(tagSize.width + 16)
+        let tagPillH: CGFloat = 21
+        let bannerH: CGFloat = 34
+        let bannerW = min(bounds.width - 32, ceil(tagPillW + bodySize.width + 34))
+        let bannerX = round((bounds.width - bannerW) * 0.5)
+        let bannerY: CGFloat = 42
+        let bannerRect = CGRect(x: bannerX, y: bannerY, width: bannerW, height: bannerH)
 
         ctx.saveGState()
-        let path = CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
-        ctx.addPath(path)
-        ctx.setFillColor(CGColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.88))
+        ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 14, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.32))
+        let bgPath = CGPath(roundedRect: bannerRect, cornerWidth: 9.5, cornerHeight: 9.5, transform: nil)
+        ctx.addPath(bgPath)
+        ctx.setFillColor(CGColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.92))
         ctx.fillPath()
-        ctx.addPath(path)
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(bgPath)
         ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18))
         ctx.setLineWidth(1.0)
         ctx.strokePath()
 
-        ctx.setFillColor(CGColor(srgbRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0))
-        ctx.fillEllipse(in: CGRect(x: pillRect.minX + 8, y: pillRect.midY - 3, width: 6, height: 6))
+        let tagRect = CGRect(
+            x: bannerRect.minX + 7,
+            y: round(bannerRect.midY - tagPillH * 0.5),
+            width: tagPillW,
+            height: tagPillH
+        )
+        let tagPath = CGPath(roundedRect: tagRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+        ctx.addPath(tagPath)
+        ctx.setFillColor(
+            mode == .window
+                ? CGColor(srgbRed: 0.91, green: 0.23, blue: 0.23, alpha: 1.0)
+                : CGColor(srgbRed: 0.24, green: 0.24, blue: 0.28, alpha: 1.0)
+        )
+        ctx.fillPath()
         ctx.restoreGState()
 
-        nsText.draw(
-            at: NSPoint(x: pillRect.minX + 19, y: round(pillRect.midY - textSize.height * 0.5)),
-            withAttributes: attrs
+        nsTag.draw(
+            at: NSPoint(x: round(tagRect.midX - tagSize.width * 0.5), y: round(tagRect.midY - tagSize.height * 0.5)),
+            withAttributes: tagAttrs
         )
+        nsBody.draw(
+            at: NSPoint(x: tagRect.maxX + 10, y: round(bannerRect.midY - bodySize.height * 0.5)),
+            withAttributes: bodyAttrs
+        )
+    }
+
+    private func drawTargetCalloutPill(
+        in ctx: CGContext,
+        badgeTag: String,
+        mainText: String,
+        hintText: String,
+        aboveRect rect: CGRect
+    ) {
+        let tagFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+        let mainFont = OverlayCanvasView.magnifierFont
+        let hintFont = NSFont.systemFont(ofSize: 11.0, weight: .medium)
+
+        let tagAttrs: [NSAttributedString.Key: Any] = [.font: tagFont, .foregroundColor: NSColor.white]
+        let mainAttrs: [NSAttributedString.Key: Any] = [.font: mainFont, .foregroundColor: NSColor.white]
+        let hintAttrs: [NSAttributedString.Key: Any] = [
+            .font: hintFont,
+            .foregroundColor: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.85, alpha: 1.0)
+        ]
+
+        let nsTag = badgeTag as NSString
+        let nsMain = mainText as NSString
+        let nsHint = hintText as NSString
+        let tagSize = nsTag.size(withAttributes: tagAttrs)
+        let mainSize = nsMain.size(withAttributes: mainAttrs)
+        let hintSize = nsHint.size(withAttributes: hintAttrs)
+
+        let tagW = ceil(tagSize.width + 12)
+        let tagH: CGFloat = 17
+        let pillH: CGFloat = 26
+        let pillW = min(bounds.width - 16, ceil(tagW + mainSize.width + hintSize.width + 34))
+        let pillX = max(8, min(bounds.width - pillW - 8, rect.minX))
+        let pillY: CGFloat
+        if rect.minY - pillH - 7 >= 84 {
+            pillY = rect.minY - pillH - 7
+        } else if rect.minY - pillH - 7 >= 8 && (rect.minX > bounds.midX + 180 || rect.maxX < bounds.midX - 180) {
+            pillY = rect.minY - pillH - 7
+        } else {
+            pillY = max(84, rect.minY + 8)
+        }
+        let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+
+        ctx.saveGState()
+        let path = CGPath(roundedRect: pillRect, cornerWidth: 7, cornerHeight: 7, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(CGColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.92))
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.20))
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        let tagRect = CGRect(x: pillRect.minX + 6, y: round(pillRect.midY - tagH * 0.5), width: tagW, height: tagH)
+        let tagPath = CGPath(roundedRect: tagRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+        ctx.addPath(tagPath)
+        ctx.setFillColor(CGColor(srgbRed: 0.92, green: 0.23, blue: 0.23, alpha: 1.0))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        nsTag.draw(
+            at: NSPoint(x: round(tagRect.midX - tagSize.width * 0.5), y: round(tagRect.midY - tagSize.height * 0.5)),
+            withAttributes: tagAttrs
+        )
+        let mainX = tagRect.maxX + 8
+        nsMain.draw(
+            at: NSPoint(x: mainX, y: round(pillRect.midY - mainSize.height * 0.5)),
+            withAttributes: mainAttrs
+        )
+        let hintX = mainX + ceil(mainSize.width) + 10
+        if hintX + hintSize.width <= pillRect.maxX - 6 {
+            nsHint.draw(
+                at: NSPoint(x: hintX, y: round(pillRect.midY - hintSize.height * 0.5)),
+                withAttributes: hintAttrs
+            )
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -1143,6 +1460,7 @@ private final class LiveRecordingSelectionView: NSView {
             let nextHover = resolveHoveredWindow(at: pt)
             if nextHover != hoveredWindow {
                 hoveredWindow = nextHover
+                controller?.updateHoveredWindowPreview(on: targetScreen, candidate: nextHover)
                 needsDisplay = true
             }
         }
@@ -1155,6 +1473,20 @@ private final class LiveRecordingSelectionView: NSView {
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         cursorPoint = pt
 
+        // In dedicated `.window` mode, clicking a different window outside/inside switches to that window immediately!
+        if controller?.targetMode == .window {
+            if let sel = selection, event.clickCount == 2, sel.contains(pt) {
+                controller?.beginLiveRecording()
+                return
+            }
+            if let sel = selection, let h = hitResizeHandle(at: pt, in: sel) {
+                dragState = .resizing(handle: h, initialRect: sel)
+                return
+            }
+            dragState = .creating(origin: pt, moved: false)
+            return
+        }
+
         if let sel = selection {
             if event.clickCount == 2 && sel.contains(pt) {
                 controller?.beginLiveRecording()
@@ -1164,7 +1496,7 @@ private final class LiveRecordingSelectionView: NSView {
                 dragState = .resizing(handle: h, initialRect: sel)
                 return
             }
-            if sel.contains(pt) {
+            if sel.contains(pt) && controller?.isFullScreenSelection != true {
                 dragState = .moving(startMouse: pt, initialRect: sel)
                 NSCursor.closedHand.set()
                 return
@@ -1254,13 +1586,12 @@ private final class LiveRecordingSelectionView: NSView {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             controller?.beginLiveRecording()
         case kVK_Space:
-            if selection == nil && !event.isARepeat {
-                windowPickerMode.toggle()
-                windowDepthIndex = 0
-                hoveredWindow = resolveHoveredWindow(at: cursorPoint)
-                needsDisplay = true
+            if !event.isARepeat {
+                let nextMode: ScreenRecordingSessionController.TargetMode =
+                    (controller?.targetMode == .window) ? .area : .window
+                controller?.setTargetMode(nextMode)
             }
-        case kVK_Tab where selection == nil:
+        case kVK_Tab:
             let hits = WindowSnapResolver.candidatesContaining(
                 at: cursorPoint,
                 candidatesFrontToBack: windowCandidates,
@@ -1268,8 +1599,17 @@ private final class LiveRecordingSelectionView: NSView {
             )
             if hits.count > 1 {
                 windowDepthIndex += shift ? -1 : 1
-                hoveredWindow = resolveHoveredWindow(at: cursorPoint)
-                needsDisplay = true
+                if let cand = resolveHoveredWindow(at: cursorPoint) {
+                    if controller?.targetMode == .window || controller?.selectedWindowID != nil {
+                        selection = cand.rect
+                        hoveredWindow = nil
+                        controller?.updateSelection(on: targetScreen, rect: cand.rect, isFullScreen: false, windowCandidate: cand)
+                    } else {
+                        hoveredWindow = cand
+                        controller?.updateHoveredWindowPreview(on: targetScreen, candidate: cand)
+                    }
+                    needsDisplay = true
+                }
             }
         case kVK_Delete, kVK_ForwardDelete:
             if selection != nil {
@@ -1449,6 +1789,17 @@ struct RecordingSetupBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: ScreenRecordingSessionController
 
+    private var primaryRecordLabel: String {
+        let l = controller.appLanguage
+        if controller.selectedWindowID != nil || (controller.targetMode == .window && controller.hoveredWindowPreview != nil) {
+            return L10n.tr("录制窗体", "Record Window", in: l)
+        }
+        if controller.isFullScreenSelection || controller.selectionTopDown == nil {
+            return L10n.tr("全屏录制", "Record Full", in: l)
+        }
+        return L10n.tr("录制区域", "Record Area", in: l)
+    }
+
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let l = controller.appLanguage
@@ -1456,41 +1807,38 @@ struct RecordingSetupBarView: View {
         let hasAudioFormat = cfg.format.supportsAudio
 
         HStack(spacing: 5) {
-            HStack(spacing: 5) {
-                if controller.selectedWindowID != nil {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(p.inkPrimary)
-                } else {
-                    Circle()
-                        .fill(Color(.sRGB, red: 0.93, green: 0.25, blue: 0.25, opacity: 1.0))
-                        .frame(width: 6.5, height: 6.5)
-                }
-
-                if controller.selectionTopDown != nil {
-                    Text("\(controller.outputPixelWidth) × \(controller.outputPixelHeight)")
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(p.inkMono)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Text(L10n.tr("框选或点选窗口", "Drag or Click Window", in: l))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(p.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+            // Explicit 3-way target mode switcher: [ 区域 | 窗体 | 全屏 ]
+            HStack(spacing: 2) {
+                ForEach(ScreenRecordingSessionController.TargetMode.allCases, id: \.rawValue) { mode in
+                    Button {
+                        controller.setTargetMode(mode)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: mode.symbolName)
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(mode.title(in: l))
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(RecordingBarPillStyle(
+                        role: controller.targetMode == mode ? .activeThumb : .secondary,
+                        compact: true
+                    ))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help({
+                        switch mode {
+                        case .area:
+                            return L10n.tr("自由拖拽框选录制区域", "Drag to record a custom screen area", in: l)
+                        case .window:
+                            return L10n.tr("独立窗体录像（防遮挡，按 Space 快速切换，Tab 切换下层窗口）", "Occlusion-free Window Recording (Space to toggle, Tab to cycle windows)", in: l)
+                        case .fullScreen:
+                            return L10n.tr("全屏录制 (⌘A)", "Full Screen Recording (⌘A)", in: l)
+                        }
+                    }())
                 }
             }
 
             Spacer(minLength: 4)
-
-            Button(L10n.tr("全屏", "Full", in: l)) {
-                controller.selectFullScreen()
-            }
-            .buttonStyle(RecordingBarPillStyle(role: controller.isFullScreenSelection ? .activeThumb : .secondary, compact: true))
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("选择全屏录制 (⌘A)", "Select Full Screen (⌘A)", in: l))
 
             Rectangle()
                 .fill(p.cardBorder)
@@ -1585,9 +1933,7 @@ struct RecordingSetupBarView: View {
                     Circle()
                         .fill(Color.white)
                         .frame(width: 6.5, height: 6.5)
-                    Text(controller.selectionTopDown == nil
-                         ? L10n.tr("全屏录制", "Record Full", in: l)
-                         : L10n.tr("开始录制", "Record", in: l))
+                    Text(primaryRecordLabel)
                         .lineLimit(1)
                 }
             }

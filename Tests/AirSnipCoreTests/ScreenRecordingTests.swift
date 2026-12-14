@@ -19,6 +19,7 @@ final class ScreenRecordingTests: XCTestCase {
         XCTAssertEqual(fresh.recording.countdown, .none)
         XCTAssertTrue(fresh.recording.copyFileToClipboard)
         XCTAssertEqual(fresh.hotkeys.recordCapture, HotkeyBinding(keyCode: kVK_ANSI_V, modifiers: [.control]))
+        XCTAssertEqual(fresh.hotkeys.windowRecordCapture, .unbound)
         XCTAssertEqual(fresh.hotkeys.record, HotkeyBinding(keyCode: kVK_ANSI_V, modifiers: []))
         XCTAssertTrue(fresh.hotkeyConflicts(in: .zhHans).isEmpty)
         XCTAssertTrue(fresh.hotkeyConflicts(in: .en).isEmpty)

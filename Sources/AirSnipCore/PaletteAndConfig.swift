@@ -535,6 +535,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public var windowCapture: HotkeyBinding
     public var longshotCapture: HotkeyBinding
     public var recordCapture: HotkeyBinding
+    public var windowRecordCapture: HotkeyBinding
     public var ocrCapture: HotkeyBinding
     public var translateSelection: HotkeyBinding
     public var translateCapture: HotkeyBinding
@@ -550,6 +551,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         windowCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.control]),
         longshotCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.control]),
         recordCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_V, modifiers: [.control]),
+        windowRecordCapture: HotkeyBinding = .unbound,
         ocrCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_F, modifiers: [.control]),
         translateSelection: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.option]),
         translateCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.option]),
@@ -564,6 +566,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         self.windowCapture = windowCapture
         self.longshotCapture = longshotCapture
         self.recordCapture = recordCapture
+        self.windowRecordCapture = windowRecordCapture
         self.ocrCapture = ocrCapture
         self.translateSelection = translateSelection
         self.translateCapture = translateCapture
@@ -576,7 +579,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case screenshot, windowCapture, longshotCapture, recordCapture, ocrCapture, translateSelection, translateCapture
+        case screenshot, windowCapture, longshotCapture, recordCapture, windowRecordCapture, ocrCapture, translateSelection, translateCapture
         case pin, pinBorderToggle, recapture, longshot, record, ocr
     }
 
@@ -617,6 +620,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
             let allExistingGlobals = existingGlobals + [self.translateSelection, self.translateCapture]
             self.recordCapture = allExistingGlobals.contains(defaults.recordCapture) ? .unbound : defaults.recordCapture
         }
+        self.windowRecordCapture = try c.decodeIfPresent(HotkeyBinding.self, forKey: .windowRecordCapture) ?? .unbound
         self.recapture = try c.decodeIfPresent(HotkeyBinding.self, forKey: .recapture) ?? defaults.recapture
         self.longshot = try c.decodeIfPresent(HotkeyBinding.self, forKey: .longshot) ?? defaults.longshot
         self.ocr = try c.decodeIfPresent(HotkeyBinding.self, forKey: .ocr) ?? defaults.ocr
@@ -1224,6 +1228,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
                     decodedHotkeys.longshotCapture,
                     decodedHotkeys.ocrCapture,
                     decodedHotkeys.recordCapture,
+                    decodedHotkeys.windowRecordCapture,
                     decodedHotkeys.translateSelection,
                     decodedHotkeys.translateCapture,
                     decodedHotkeys.pin,
@@ -1390,6 +1395,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
             (L10n.tr("窗体截图", "Capture Window", in: l), hotkeys.windowCapture),
             (L10n.tr("页面长截图", "Scrolling Capture", in: l), hotkeys.longshotCapture),
             (L10n.tr("屏幕录像", "Record Screen", in: l), hotkeys.recordCapture),
+            (L10n.tr("窗体录像", "Record Window", in: l), hotkeys.windowRecordCapture),
             (L10n.tr("截图识字", "Capture & OCR", in: l), hotkeys.ocrCapture),
             (L10n.tr("划词翻译", "Translate Selection", in: l), hotkeys.translateSelection),
             (L10n.tr("截图翻译", "Capture & Translate", in: l), hotkeys.translateCapture),

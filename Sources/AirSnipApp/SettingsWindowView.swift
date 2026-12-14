@@ -1391,6 +1391,10 @@ private struct HotkeysSettingsPane: View {
                     app.updateConfig { $0.hotkeys.recordCapture = b }
                 }
                 MagpieRowDivider()
+                HotkeyRow(title: L10n.tr("独立窗体录像", "Record Window", in: lang), slotID: "global.windowRecordCapture", binding: app.config.hotkeys.windowRecordCapture, recordingSlot: $recordingSlot) { b in
+                    app.updateConfig { $0.hotkeys.windowRecordCapture = b }
+                }
+                MagpieRowDivider()
                 HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot) { b in
                     app.updateConfig { $0.hotkeys.ocrCapture = b }
                 }
@@ -2236,6 +2240,11 @@ private struct SettingsSearchResultsPane: View {
             SearchEntry(id: "hk.rec", keywords: "快捷键 shortcuts 热键 屏幕录像 录屏 ^V ⌃V V record screen video hotkey") {
                 AnyView(HotkeyRow(title: L10n.tr("屏幕录像", "Record Screen", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.rec", binding: app.config.hotkeys.recordCapture, recordingSlot: $recordingSlot) { b in
                     app.updateConfig { $0.hotkeys.recordCapture = b }
+                })
+            },
+            SearchEntry(id: "hk.winrec", keywords: "快捷键 shortcuts 热键 独立窗体录像 窗体录像 窗口录像 record window video hotkey") {
+                AnyView(HotkeyRow(title: L10n.tr("独立窗体录像", "Record Window", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.winrec", binding: app.config.hotkeys.windowRecordCapture, recordingSlot: $recordingSlot) { b in
+                    app.updateConfig { $0.hotkeys.windowRecordCapture = b }
                 })
             },
             SearchEntry(id: "hk.ocr", keywords: "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey") {
