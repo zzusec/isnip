@@ -480,10 +480,21 @@ private struct OCRBubbleCardView: View {
             return L10n.tr("文字识别", "Text Recognition", in: lang)
         }()
 
+        let headerSymbol: String = {
+            if manager.sourceImage == nil {
+                return "character.bubble"
+            }
+            if manager.isTranslationVisible,
+               NSImage(systemSymbolName: "translate", accessibilityDescription: nil) != nil {
+                return "translate"
+            }
+            return "text.viewfinder"
+        }()
+
         VStack(spacing: 10) {
             // Top Header Bar
             HStack(spacing: 8) {
-                Image(systemName: manager.sourceImage == nil ? "character.bubble" : "text.viewfinder")
+                Image(systemName: headerSymbol)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(p.inkPrimary)
 

@@ -194,9 +194,11 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         selectionSourceApplication = NSWorkspace.shared.frontmostApplication
     }
 
-    private func menuIcon(_ symbolName: String) -> NSImage? {
+    private func menuIcon(_ symbolName: String, fallback: String? = nil) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: 13.0, weight: .medium)
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+            ?? fallback.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        let img = base?.withSymbolConfiguration(cfg)
         img?.isTemplate = true
         return img
     }
@@ -345,7 +347,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let trCapTitle = L10n.tr("截图翻译", "Capture & Translate", in: l)
         let translateCaptureItem = NSMenuItem(title: trCapTitle, action: #selector(menuTranslateCapture), keyEquivalent: "")
         applyMenuShortcut(config.hotkeys.translateCapture, to: translateCaptureItem, baseTitle: trCapTitle)
-        translateCaptureItem.image = menuIcon("character.viewfinder")
+        translateCaptureItem.image = menuIcon("translate", fallback: "character.book.closed")
         translateCaptureItem.target = self
         menu.addItem(translateCaptureItem)
 

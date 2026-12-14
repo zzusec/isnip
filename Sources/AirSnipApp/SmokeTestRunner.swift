@@ -1371,6 +1371,16 @@ public enum SmokeTestRunner {
                     tallEditCoord.cancelSession()
                 }
 
+                let menuCheckApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("menu-icon-check.json"))
+                let statusMenu = NSMenu(title: "iSnip")
+                menuCheckApp.menuNeedsUpdate(statusMenu)
+                let nonSeparatorItems = statusMenu.items.filter { !$0.isSeparatorItem }
+                let missingMenuIcons = nonSeparatorItems.filter { $0.image == nil }.map(\.title)
+                guard !nonSeparatorItems.isEmpty, missingMenuIcons.isEmpty else {
+                    fputs("FAIL: Status menu items missing icon: \(missingMenuIcons)\n", stderr)
+                    return false
+                }
+
                 // Optional Settings window snapshot dump when AIRSNIP_SMOKE_PREVIEW_DIR is active
                 if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
                     let dirURL = URL(fileURLWithPath: dirPath)
