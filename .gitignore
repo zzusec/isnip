@@ -3,3 +3,10 @@
 .swiftpm/
 dist/
 *.xcuserdata
+
+# Windows (.NET 8)
+windows/dist/
+windows/**/bin/
+windows/**/obj/
+windows/Vendor/Helpers/*.exe
+windows/.vs/

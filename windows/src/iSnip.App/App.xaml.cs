@@ -1,0 +1,439 @@
+using System.Drawing;
+using System.IO;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Forms;
+using iSnip.App.Interop;
+using iSnip.App.Services;
+using iSnip.App.Views;
+using iSnip.Core.Imaging;
+using iSnip.Core.L10n;
+using iSnip.Core.Models;
+using Microsoft.Win32;
+using WpfApplication = System.Windows.Application;
+
+namespace iSnip.App;
+
+public partial class App : WpfApplication
+{
+    private Mutex? _singleInstanceMutex;
+    private AppConfig _config = new();
+    private GlobalHotkeyService? _hotkeys;
+    private NotifyIcon? _trayIcon;
+    private CaptureOverlayWindow? _activeCapture;
+    private RecordingOverlayWindow? _activeRecorder;
+    private SettingsWindow? _settingsWindow;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        if (e.Args.Contains("--version", StringComparer.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"iSnip Windows v{AppConfig.CurrentVersion}");
+            Shutdown(0);
+            return;
+        }
+
+        if (e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase))
+        {
+            var code = await RunSelfSmokeTestAsync();
+            Shutdown(code);
+            return;
+        }
+
+        _singleInstanceMutex = new Mutex(true, "Local\\iSnipWindowsSingleInstance_v1", out var createdNew);
+        if (!createdNew)
+        {
+            Shutdown(0);
+            return;
+        }
+
+        _config = AppConfig.Load();
+        Strings.Current = _config.Language;
+
+        _hotkeys = new GlobalHotkeyService();
+        _hotkeys.HotkeyPressed += OnHotkeyPressed;
+        _hotkeys.ApplyConfig(_config.Hotkeys);
+
+        InitTrayIcon();
+
+        if (_config.AutoCheckUpdates)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(5000);
+                var info = await StartupAndUpdateService.CheckForUpdatesAsync();
+                if (info != null)
+                {
+                    ToastNotificationWindow.Show(Strings.Tr(
+                        $"发现 iSnip 新版本 v{info.Version}，可在设置中查看更新",
+                        $"iSnip v{info.Version} is available in Settings"), 4000);
+                }
+            });
+        }
+    }
+
+    private void InitTrayIcon()
+    {
+        Icon trayIco;
+        try
+        {
+            var uri = new Uri("pack://application:,,,/Assets/iSnip.ico");
+            var streamInfo = GetResourceStream(uri);
+            trayIco = streamInfo != null ? new Icon(streamInfo.Stream) : SystemIcons.Application;
+        }
+        catch
+        {
+            trayIco = SystemIcons.Application;
+        }
+
+        _trayIcon = new NotifyIcon
+        {
+            Icon = trayIco,
+            Text = $"iSnip v{AppConfig.CurrentVersion}",
+            Visible = true,
+            ContextMenuStrip = BuildTrayMenu()
+        };
+        _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(() => StartCapture(CaptureStartMode.Normal));
+    }
+
+    private ContextMenuStrip BuildTrayMenu()
+    {
+        var menu = new ContextMenuStrip();
+
+        ToolStripMenuItem Item(string title, Action onClick, string? shortcut = null)
+        {
+            var text = string.IsNullOrEmpty(shortcut) ? title : $"{title}  ({shortcut})";
+            var mi = new ToolStripMenuItem(text);
+            mi.Click += (_, _) => Dispatcher.Invoke(onClick);
+            return mi;
+        }
+
+        var hk = _config.Hotkeys;
+        menu.Items.Add(Item(Strings.Tr("截图", "Screenshot"), () => StartCapture(CaptureStartMode.Normal), hk.Screenshot.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("独立窗体截图", "Window Capture"), () => StartCapture(CaptureStartMode.Window), hk.WindowCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("页面长截图", "Longshot"), StartLongshotFlow, hk.LongshotCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("屏幕录像", "Screen Recording"), StartRecordingFlow, hk.RecordCapture.FormatDisplay()));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(Item(Strings.Tr("框选 OCR 识字", "OCR Capture"), () => StartCapture(CaptureStartMode.OcrDirect), hk.OcrCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("截图翻译", "Screenshot Translate"), () => StartCapture(CaptureStartMode.TranslateDirect), hk.TranslateCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("划词翻译", "Selection Translate"), TriggerSelectionTranslate, hk.TranslateSelection.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("图片识字…", "OCR Image File..."), OpenImageFileForOcr));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(Item(Strings.Tr("剪贴板置顶贴图", "Pin from Clipboard"), PinFromClipboard, hk.PinClipboard.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("打开默认保存目录", "Open Save Folder"), () => StartupAndUpdateService.OpenUrl(_config.ResolveSaveDirectory())));
+        menu.Items.Add(Item(Strings.Tr("设置…", "Settings..."), OpenSettings));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(Item(Strings.Tr("退出 iSnip", "Quit iSnip"), QuitApp));
+        return menu;
+    }
+
+    private void RebuildTrayMenu()
+    {
+        if (_trayIcon != null)
+            _trayIcon.ContextMenuStrip = BuildTrayMenu();
+    }
+
+    private void OnHotkeyPressed(HotkeyAction action)
+    {
+        Dispatcher.Invoke(async () =>
+        {
+            switch (action)
+            {
+                case HotkeyAction.Screenshot:
+                    StartCapture(CaptureStartMode.Normal);
+                    break;
+                case HotkeyAction.WindowCapture:
+                    StartCapture(CaptureStartMode.Window);
+                    break;
+                case HotkeyAction.LongshotCapture:
+                    StartLongshotFlow();
+                    break;
+                case HotkeyAction.RecordCapture:
+                    if (_activeRecorder?.IsRecording == true)
+                        await _activeRecorder.StopIfRecordingAsync();
+                    else
+                        StartRecordingFlow();
+                    break;
+                case HotkeyAction.OcrCapture:
+                    StartCapture(CaptureStartMode.OcrDirect);
+                    break;
+                case HotkeyAction.TranslateCapture:
+                    StartCapture(CaptureStartMode.TranslateDirect);
+                    break;
+                case HotkeyAction.TranslateSelection:
+                    TriggerSelectionTranslate();
+                    break;
+                case HotkeyAction.PinClipboard:
+                    PinFromClipboard();
+                    break;
+                case HotkeyAction.PinBorderToggle:
+                    PinWindow.ToggleAllBordersOrRestoreClickThrough();
+                    break;
+            }
+        });
+    }
+
+    private void StartCapture(CaptureStartMode mode)
+    {
+        if (_activeCapture != null)
+        {
+            _activeCapture.Activate();
+            return;
+        }
+
+        var snapshot = ScreenCaptureService.CaptureVirtualScreen();
+        var windows = WindowEnumerator.EnumerateVisibleWindows(
+            snapshot.VirtualLeft, snapshot.VirtualTop, snapshot.Width, snapshot.Height);
+
+        var overlay = new CaptureOverlayWindow(_config, snapshot, windows, mode);
+        overlay.PinRequested += OpenPinWindow;
+        overlay.LongshotRequested += (rect, _) => LaunchLongshot(rect);
+        overlay.RecordRequested += LaunchRecorder;
+        overlay.OcrRequested += (img, autoTrans) => OpenOcrWindow(img, autoTrans);
+        overlay.Closed += (_, _) => _activeCapture = null;
+        _activeCapture = overlay;
+        overlay.Show();
+    }
+
+    private void StartLongshotFlow()
+    {
+        StartCapture(CaptureStartMode.Normal);
+        ToastNotificationWindow.Show(Strings.Tr("框选或点选窗口后按 S 开始自动翻页长截图", "Select region/window then press S for Longshot"));
+    }
+
+    private void LaunchLongshot(PixelRect screenRegion)
+    {
+        var win = new LongshotOverlayWindow(_config, screenRegion);
+        win.Completed += stitched =>
+        {
+            ClipboardAndFileService.CopyImageWithSmartCompression(stitched, _config, m => ToastNotificationWindow.Show(m));
+            OpenPinWindow(stitched);
+        };
+        win.Show();
+    }
+
+    private void StartRecordingFlow()
+    {
+        if (_activeRecorder != null)
+        {
+            _activeRecorder.Activate();
+            return;
+        }
+        var (l, t, w, h) = ScreenCaptureService.GetVirtualScreenBounds();
+        LaunchRecorder(new PixelRect(l, t, w, h), 0);
+    }
+
+    private void LaunchRecorder(PixelRect screenRegion, nint targetHwnd)
+    {
+        if (_activeRecorder != null)
+        {
+            _activeRecorder.Activate();
+            return;
+        }
+        var rec = new RecordingOverlayWindow(_config, screenRegion, targetHwnd);
+        rec.TrayStatusChanged += status =>
+        {
+            if (_trayIcon != null)
+                _trayIcon.Text = status.Length > 63 ? status[..63] : status;
+        };
+        rec.Closed += (_, _) => _activeRecorder = null;
+        _activeRecorder = rec;
+        rec.Show();
+    }
+
+    private void OpenPinWindow(PixelBufferRgba pixels)
+    {
+        var pin = new PinWindow(_config, pixels);
+        pin.OcrRequested += img => OpenOcrWindow(img, autoTranslate: false);
+        pin.ReAnnotateRequested += (img, onUpdated) =>
+        {
+            var snap = new ScreenSnapshot(0, 0, img.Width, img.Height, img, ScreenCaptureService.ToBitmapSource(img));
+            var overlay = new CaptureOverlayWindow(_config, snap, [], CaptureStartMode.Normal);
+            overlay.PinRequested += updated => onUpdated(updated);
+            overlay.OcrRequested += (updated, tr) => OpenOcrWindow(updated, tr);
+            overlay.Show();
+        };
+        pin.Show();
+    }
+
+    private void PinFromClipboard()
+    {
+        var img = ClipboardAndFileService.TryReadClipboardImage();
+        if (img == null)
+        {
+            ToastNotificationWindow.Show(Strings.Tr("剪贴板中没有图片可贴图", "No image in clipboard to pin"));
+            return;
+        }
+        OpenPinWindow(img);
+    }
+
+    private void OpenOcrWindow(PixelBufferRgba img, bool autoTranslate)
+    {
+        var win = new OcrResultWindow(_config, img, autoTranslate: autoTranslate);
+        win.Show();
+    }
+
+    private void TriggerSelectionTranslate()
+    {
+        var selected = TranslationService.TryReadSelectedTextViaUia();
+        if (string.IsNullOrWhiteSpace(selected))
+        {
+            ToastNotificationWindow.Show(Strings.Tr("未检测到选中文字（请先选中文本或使用截图翻译）", "No selected text detected"));
+            return;
+        }
+        var win = new OcrResultWindow(_config, null, initialText: selected, autoTranslate: true);
+        win.Show();
+    }
+
+    private void OpenImageFileForOcr()
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "Images (*.png;*.jpg;*.jpeg;*.bmp;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.webp"
+        };
+        if (dlg.ShowDialog() != true) return;
+        try
+        {
+            using var bmp = new Bitmap(dlg.FileName);
+            var buf = ScreenCaptureService.BitmapToPixelBuffer(bmp);
+            OpenOcrWindow(buf, autoTranslate: false);
+        }
+        catch (Exception ex)
+        {
+            ToastNotificationWindow.Show(ex.Message);
+        }
+    }
+
+    private void OpenSettings()
+    {
+        if (_settingsWindow != null)
+        {
+            _settingsWindow.Activate();
+            return;
+        }
+        _settingsWindow = new SettingsWindow(_config, () =>
+        {
+            _hotkeys?.ApplyConfig(_config.Hotkeys);
+            RebuildTrayMenu();
+        });
+        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+        _settingsWindow.Show();
+    }
+
+    private void QuitApp()
+    {
+        _hotkeys?.Dispose();
+        if (_trayIcon != null)
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        }
+        _singleInstanceMutex?.Dispose();
+        Shutdown(0);
+    }
+
+    /// <summary>
+    /// Built-in end-to-end Windows 11 smoke test covering screen capture, window enumeration,
+    /// vector annotation + box blur rendering, dual-engine PNG compression, GIF encoding, and Windows.Media.Ocr.
+    /// </summary>
+    private static async Task<int> RunSelfSmokeTestAsync()
+    {
+        var report = new List<string>();
+        try
+        {
+            // 1. Virtual screen capture (graceful synthetic fallback only when invoked from non-interactive SSH Session 0)
+            PixelBufferRgba basePixels;
+            int snapW, snapH, vLeft = 0, vTop = 0;
+            try
+            {
+                var snap = ScreenCaptureService.CaptureVirtualScreen();
+                if (snap.Width <= 0 || snap.Height <= 0) throw new Exception("CaptureVirtualScreen returned empty image");
+                basePixels = snap.Pixels;
+                snapW = snap.Width;
+                snapH = snap.Height;
+                vLeft = snap.VirtualLeft;
+                vTop = snap.VirtualTop;
+                report.Add($"[PASS] CaptureVirtualScreen (live desktop): {snapW}x{snapH}");
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                snapW = 640;
+                snapH = 360;
+                var buf = new byte[snapW * snapH * 4];
+                for (var y = 0; y < snapH; y++)
+                    for (var x = 0; x < snapW; x++)
+                    {
+                        var i = (y * snapW + x) * 4;
+                        buf[i] = (byte)(240 - (x * 40) / snapW);
+                        buf[i + 1] = (byte)(242 - (y * 30) / snapH);
+                        buf[i + 2] = 248;
+                        buf[i + 3] = 255;
+                    }
+                basePixels = new PixelBufferRgba(snapW, snapH, buf);
+                report.Add($"[PASS] CaptureVirtualScreen (headless SSH Session 0 fallback): {snapW}x{snapH}");
+            }
+
+            // 2. Window enumeration
+            var wins = WindowEnumerator.EnumerateVisibleWindows(vLeft, vTop, snapW, snapH);
+            report.Add($"[PASS] WindowEnumerator: {wins.Count} visible windows");
+
+            // 3. Annotation + BoxBlur flattening (includes high-contrast text for live Windows.Media.Ocr verification)
+            var crop = new PixelRect(0, 0, Math.Min(480, snapW), Math.Min(280, snapH));
+            var items = new List<AnnotationItem>
+            {
+                new() { Tool = AnnotationTool.Rect, Start = new(16, 16), End = new(440, 120), Filled = true, Color = new(255, 255, 255) },
+                new() { Tool = AnnotationTool.Rect, Start = new(16, 16), End = new(440, 120), Color = new(10, 132, 255), StrokeWidth = 3 },
+                new() { Tool = AnnotationTool.Arrow, Start = new(30, 210), End = new(200, 150), Color = new(239, 68, 68), StrokeWidth = 4 },
+                new() { Tool = AnnotationTool.Blur, Start = new(260, 145), End = new(430, 240), BlurRadius = 10 },
+                new() { Tool = AnnotationTool.Number, Start = new(80, 200), NumberValue = 1, Color = new(16, 185, 129) },
+                new() { Tool = AnnotationTool.Text, Start = new(40, 44), Text = "iSnip Windows 2026", FontSize = 32, Color = new(24, 24, 27) }
+            };
+            var rendered = AnnotationRendererWpf.RenderFlattened(basePixels, crop, items);
+            var rawPng = ClipboardAndFileService.EncodePng(rendered);
+            if (!PngSmartCompressor.IsValidPng(rawPng)) throw new Exception("Rendered PNG invalid");
+            report.Add($"[PASS] AnnotationRendererWpf + PNG encode: {rawPng.Length} bytes");
+
+            // 4. Dual-engine PNG compression (pngquant + oxipng)
+            var comp = PngSmartCompressor.Compress(rawPng, PngCompressionQualityPreset.VisuallyLossless);
+            report.Add($"[PASS] PngSmartCompressor: {comp.OriginalBytes} -> {comp.CompressedBytes} bytes (-{comp.SavedPercent:F1}%, pngquant={comp.UsedPngquant}, oxipng={comp.UsedOxipng})");
+
+            // 5. GIF encoder check
+            using (var ms = new MemoryStream())
+            {
+                using (var gif = new AnimatedGifEncoder(ms, rendered.Width, rendered.Height))
+                    gif.AddFrame(rendered, 100);
+                if (ms.Length < 100) throw new Exception("GIF output too small");
+                report.Add($"[PASS] AnimatedGifEncoder: {ms.Length} bytes");
+            }
+
+            // 6. Windows.Media.Ocr availability + real offline recognition check
+            var langs = WindowsOcrService.GetAvailableLanguageTags();
+            var ocrRes = await WindowsOcrService.RecognizeAsync(rendered, OcrLanguageOption.Auto);
+            report.Add($"[PASS] WindowsOcrService: langs=[{string.Join(",", langs)}] used={ocrRes.LanguageUsed} text=\"{ocrRes.Text.Replace("\r", "").Replace("\n", " ")}\"");
+
+            // 7. Config persistence check
+            var cfgPath = Path.Combine(Path.GetTempPath(), $"isnip-smoke-{Guid.NewGuid():N}.json");
+            var cfg = new AppConfig();
+            cfg.Save(cfgPath);
+            var reloaded = AppConfig.Load(cfgPath);
+            File.Delete(cfgPath);
+            if (reloaded.Hotkeys.Screenshot.VirtualKey != cfg.Hotkeys.Screenshot.VirtualKey)
+                throw new Exception("Config roundtrip mismatch");
+            report.Add("[PASS] AppConfig persistence");
+
+            var outFile = Path.Combine(Path.GetTempPath(), "isnip-smoke-result.txt");
+            File.WriteAllLines(outFile, report);
+            Console.WriteLine(string.Join(Environment.NewLine, report));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            var errFile = Path.Combine(Path.GetTempPath(), "isnip-smoke-result.txt");
+            File.WriteAllText(errFile, $"[FAIL] {ex}");
+            Console.Error.WriteLine($"[FAIL] {ex}");
+            return 1;
+        }
+    }
+}

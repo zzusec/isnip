@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>iSnip.Core</RootNamespace>
+    <AssemblyName>iSnip.Core</AssemblyName>
+  </PropertyGroup>
+</Project>
