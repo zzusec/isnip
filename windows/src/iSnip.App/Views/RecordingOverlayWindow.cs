@@ -10,7 +10,9 @@ using iSnip.Core.L10n;
 using iSnip.Core.Models;
 using iSnip.Core.Recording;
 using WpfBrushes = System.Windows.Media.Brushes;
+using WpfCursors = System.Windows.Input.Cursors;
 using WpfKey = System.Windows.Input.Key;
+using WpfOrientation = System.Windows.Controls.Orientation;
 
 namespace iSnip.App.Views;
 
@@ -22,13 +24,14 @@ public sealed class RecordingOverlayWindow : Window
     private readonly ScreenRecordingService _recorder = new();
 
     private readonly TextBlock _timerLabel;
-    private readonly System.Windows.Controls.Button _startStopBtn;
-    private readonly System.Windows.Controls.Button _pauseBtn;
-    private readonly System.Windows.Controls.Button _fmtBtn;
-    private readonly System.Windows.Controls.Button _fpsBtn;
-    private readonly System.Windows.Controls.Button _sysAudioBtn;
-    private readonly System.Windows.Controls.Button _micBtn;
-    private readonly System.Windows.Controls.Button _countdownBtn;
+    private readonly Border _startStopBtn;
+    private readonly TextBlock _startStopLabel;
+    private readonly Border _pauseBtn;
+    private readonly Border _fmtBtn;
+    private readonly Border _fpsBtn;
+    private readonly Border _sysAudioBtn;
+    private readonly Border _micBtn;
+    private readonly Border _countdownBtn;
     private bool _isCountingDown;
 
     public event Action<string>? TrayStatusChanged;
@@ -52,62 +55,72 @@ public sealed class RecordingOverlayWindow : Window
         {
             Text = $"{screenRegion.Width}×{screenRegion.Height}",
             Foreground = theme.InkPrimary,
-            FontFamily = new System.Windows.Media.FontFamily("Consolas, Segoe UI"),
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 8, 0)
-        };
-
-        _fmtBtn = MakeToggle(_config.RecordingFormat.ToString().ToUpperInvariant(), true, ToggleFormat);
-        _fpsBtn = MakeToggle($"{_config.RecordingFps} FPS", true, ToggleFps);
-        _sysAudioBtn = MakeToggle(Strings.Tr("系统音", "SysAudio"), _config.RecordSystemAudio, ToggleSysAudio);
-        _micBtn = MakeToggle(Strings.Tr("麦克风", "Mic"), _config.RecordMicrophone, ToggleMic);
-        _countdownBtn = MakeToggle("3s", _config.RecordCountdown3s, ToggleCountdown);
-
-        _pauseBtn = MakeToggle(Strings.Tr("暂停", "Pause"), false, TogglePause);
-        _pauseBtn.Visibility = Visibility.Collapsed;
-
-        _startStopBtn = new System.Windows.Controls.Button
-        {
-            Content = "● " + Strings.Tr("开始录制", "Record"),
-            Height = 28,
-            Padding = new Thickness(12, 0, 12, 0),
-            Margin = new Thickness(4, 0, 4, 0),
-            Background = theme.Danger,
-            Foreground = WpfBrushes.White,
-            BorderThickness = new Thickness(0),
+            FontFamily = MagpieTheme.MonoFont,
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
-            Cursor = System.Windows.Input.Cursors.Hand
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 10, 0)
         };
-        _startStopBtn.Click += async (_, _) => await StartOrStopAsync();
 
-        var closeBtn = MakeToggle("✕", false, () =>
+        _fmtBtn = MakePillToggle(theme, _config.RecordingFormat.ToString().ToUpperInvariant(), true, ToggleFormat);
+        _fpsBtn = MakePillToggle(theme, $"{_config.RecordingFps} FPS", true, ToggleFps);
+        _sysAudioBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Speaker, Strings.Tr("系统声音", "System Audio"), ToggleSysAudio, isActive: () => _config.RecordSystemAudio, size: 28, iconSize: 14);
+        _micBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Mic, Strings.Tr("麦克风", "Microphone"), ToggleMic, isActive: () => _config.RecordMicrophone, size: 28, iconSize: 14);
+        _countdownBtn = MakePillToggle(theme, "3s", _config.RecordCountdown3s, ToggleCountdown);
+        _pauseBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Pause, Strings.Tr("暂停/继续", "Pause/Resume"), TogglePause, size: 28, iconSize: 14);
+        _pauseBtn.Visibility = Visibility.Collapsed;
+
+        _startStopLabel = new TextBlock
+        {
+            Text = Strings.Tr("开始录制", "Record"),
+            Foreground = WpfBrushes.White,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var recContent = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var recDot = new System.Windows.Shapes.Ellipse { Width = 7, Height = 7, Fill = WpfBrushes.White, Margin = new Thickness(0, 0, 6, 0) };
+        recContent.Children.Add(recDot);
+        recContent.Children.Add(_startStopLabel);
+
+        _startStopBtn = new Border
+        {
+            Height = 28,
+            CornerRadius = new CornerRadius(7.5),
+            Padding = new Thickness(11, 0, 12, 0),
+            Margin = new Thickness(6, 0, 4, 0),
+            Background = theme.Danger,
+            Cursor = WpfCursors.Hand,
+            Child = recContent
+        };
+        _startStopBtn.MouseEnter += (_, _) => _startStopBtn.Background = theme.DangerHover;
+        _startStopBtn.MouseLeave += (_, _) => _startStopBtn.Background = theme.Danger;
+        _startStopBtn.MouseLeftButtonUp += async (_, e) => { e.Handled = true; await StartOrStopAsync(); };
+
+        var closeBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Close, Strings.Tr("关闭", "Close"), () =>
         {
             if (!_recorder.IsRecording) Close();
-        });
+        }, iconColor: theme.InkSecondary, size: 28, iconSize: 12);
 
         var bar = new Border
         {
-            Background = theme.CardBg,
-            BorderBrush = theme.CardBorder,
+            Background = theme.FloatingBarBg,
+            BorderBrush = theme.FloatingBarBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(10, 6, 10, 6),
-            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.28, Color = Colors.Black },
+            Padding = new Thickness(10, 6, 8, 6),
+            Margin = new Thickness(12),
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 22, ShadowDepth = 6, Opacity = 0.28, Color = Colors.Black },
             Child = new StackPanel
             {
-                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                Orientation = WpfOrientation.Horizontal,
                 Children = { _timerLabel, _fmtBtn, _fpsBtn, _sysAudioBtn, _micBtn, _countdownBtn, _pauseBtn, _startStopBtn, closeBtn }
             }
         };
 
         Content = bar;
-        MouseLeftButtonDown += (_, e) =>
-        {
-            if (e.ButtonState == MouseButtonState.Pressed) DragMove();
-        };
+        MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
 
         Loaded += (_, _) =>
         {
@@ -115,7 +128,7 @@ public sealed class RecordingOverlayWindow : Window
             NativeMethods.SetWindowDisplayAffinity(hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
             var area = SystemParameters.WorkArea;
             Left = area.Left + (area.Width - ActualWidth) * 0.5;
-            Top = area.Top + 20;
+            Top = area.Top + 16;
         };
 
         PreviewKeyDown += (_, e) =>
@@ -128,7 +141,7 @@ public sealed class RecordingOverlayWindow : Window
             var txt = RecordingVideoSpec.FormatDuration(elapsed);
             Dispatcher.BeginInvoke(() =>
             {
-                _timerLabel.Text = "● " + txt;
+                _timerLabel.Text = txt;
                 TrayStatusChanged?.Invoke($"iSnip REC {txt}");
             });
         };
@@ -144,41 +157,50 @@ public sealed class RecordingOverlayWindow : Window
 
     public async Task StopIfRecordingAsync()
     {
-        if (_recorder.IsRecording)
-            await StartOrStopAsync();
+        if (_recorder.IsRecording) await StartOrStopAsync();
     }
 
-    private System.Windows.Controls.Button MakeToggle(string text, bool active, Action onClick)
+    private static Border MakePillToggle(MagpieTheme theme, string text, bool active, Action onClick)
     {
-        var theme = MagpieTheme.Current;
-        var b = new System.Windows.Controls.Button
+        var tb = new TextBlock
         {
-            Content = text,
+            Text = text,
+            FontFamily = MagpieTheme.MonoFont,
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
+            Foreground = active ? theme.InkPrimary : theme.InkSecondary,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var b = new Border
+        {
             Height = 26,
+            CornerRadius = new CornerRadius(6.5),
             Padding = new Thickness(8, 0, 8, 0),
             Margin = new Thickness(2, 0, 2, 0),
             Background = active ? theme.NavActivePill : WpfBrushes.Transparent,
-            Foreground = active ? theme.InkPrimary : theme.InkSecondary,
-            BorderThickness = new Thickness(0),
-            FontSize = 11.5,
-            Cursor = System.Windows.Input.Cursors.Hand
+            Cursor = WpfCursors.Hand,
+            Child = tb
         };
-        b.Click += (_, _) => onClick();
+        b.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
         return b;
     }
 
-    private void UpdateToggleStyle(System.Windows.Controls.Button btn, bool active)
+    private static void SetPillState(Border pill, bool active, string? newText = null)
     {
         var theme = MagpieTheme.Current;
-        btn.Background = active ? theme.NavActivePill : WpfBrushes.Transparent;
-        btn.Foreground = active ? theme.InkPrimary : theme.InkSecondary;
+        pill.Background = active ? theme.NavActivePill : WpfBrushes.Transparent;
+        if (pill.Child is TextBlock tb)
+        {
+            tb.Foreground = active ? theme.InkPrimary : theme.InkSecondary;
+            if (newText != null) tb.Text = newText;
+        }
     }
 
     private void ToggleFormat()
     {
         if (_recorder.IsRecording) return;
         _config.RecordingFormat = _config.RecordingFormat == RecordingFormat.Mp4 ? RecordingFormat.Gif : RecordingFormat.Mp4;
-        _fmtBtn.Content = _config.RecordingFormat.ToString().ToUpperInvariant();
+        SetPillState(_fmtBtn, true, _config.RecordingFormat.ToString().ToUpperInvariant());
         _config.Save();
     }
 
@@ -186,7 +208,7 @@ public sealed class RecordingOverlayWindow : Window
     {
         if (_recorder.IsRecording) return;
         _config.RecordingFps = _config.RecordingFps == 30 ? 60 : 30;
-        _fpsBtn.Content = $"{_config.RecordingFps} FPS";
+        SetPillState(_fpsBtn, true, $"{_config.RecordingFps} FPS");
         _config.Save();
     }
 
@@ -194,7 +216,7 @@ public sealed class RecordingOverlayWindow : Window
     {
         if (_recorder.IsRecording) return;
         _config.RecordSystemAudio = !_config.RecordSystemAudio;
-        UpdateToggleStyle(_sysAudioBtn, _config.RecordSystemAudio);
+        MagpieUiKit.RefreshIconButtonState(_sysAudioBtn);
         _config.Save();
     }
 
@@ -202,7 +224,7 @@ public sealed class RecordingOverlayWindow : Window
     {
         if (_recorder.IsRecording) return;
         _config.RecordMicrophone = !_config.RecordMicrophone;
-        UpdateToggleStyle(_micBtn, _config.RecordMicrophone);
+        MagpieUiKit.RefreshIconButtonState(_micBtn);
         _config.Save();
     }
 
@@ -210,14 +232,15 @@ public sealed class RecordingOverlayWindow : Window
     {
         if (_recorder.IsRecording) return;
         _config.RecordCountdown3s = !_config.RecordCountdown3s;
-        UpdateToggleStyle(_countdownBtn, _config.RecordCountdown3s);
+        SetPillState(_countdownBtn, _config.RecordCountdown3s);
         _config.Save();
     }
 
     private void TogglePause()
     {
         _recorder.TogglePause();
-        _pauseBtn.Content = _recorder.IsPaused ? Strings.Tr("继续", "Resume") : Strings.Tr("暂停", "Pause");
+        var theme = MagpieTheme.Current;
+        _pauseBtn.Child = MagpieIcons.CreateIcon(_recorder.IsPaused ? MagpieIcons.Play : MagpieIcons.Pause, theme.InkPrimary, 14, 1.7);
     }
 
     private async Task StartOrStopAsync()
@@ -231,7 +254,7 @@ public sealed class RecordingOverlayWindow : Window
                 _isCountingDown = true;
                 for (var c = 3; c >= 1; c--)
                 {
-                    _timerLabel.Text = Strings.Tr($"准备 {c}…", $"Start in {c}...");
+                    _timerLabel.Text = Strings.Tr($"准备 {c}…", $"In {c}...");
                     await Task.Delay(950);
                 }
                 _isCountingDown = false;
@@ -241,26 +264,18 @@ public sealed class RecordingOverlayWindow : Window
             var outPath = ClipboardAndFileService.GenerateUniqueFilePath(_config.ResolveSaveDirectory(), "iSnip_Rec", ext);
 
             var opts = new RecordingStartOptions(
-                _region,
-                _targetHwnd,
-                _config.RecordingFormat,
-                _config.RecordingQuality,
-                _config.RecordingFps,
-                _config.RecordSystemAudio,
-                _config.RecordMicrophone,
-                _config.RecordShowCursor,
-                _config.RecordMouseClickRipple,
-                outPath);
+                _region, _targetHwnd, _config.RecordingFormat, _config.RecordingQuality, _config.RecordingFps,
+                _config.RecordSystemAudio, _config.RecordMicrophone, _config.RecordShowCursor, _config.RecordMouseClickRipple, outPath);
 
             _recorder.Start(opts);
-            _startStopBtn.Content = "■ " + Strings.Tr("停止保存", "Stop");
+            _startStopLabel.Text = Strings.Tr("停止保存", "Stop");
             _pauseBtn.Visibility = Visibility.Visible;
             _fmtBtn.IsEnabled = _fpsBtn.IsEnabled = _sysAudioBtn.IsEnabled = _micBtn.IsEnabled = _countdownBtn.IsEnabled = false;
         }
         else
         {
             _startStopBtn.IsEnabled = false;
-            _timerLabel.Text = Strings.Tr("正在封装保存…", "Finalizing...");
+            _timerLabel.Text = Strings.Tr("封装中…", "Saving...");
             var saved = await _recorder.StopAsync();
             if (!string.IsNullOrEmpty(saved))
             {

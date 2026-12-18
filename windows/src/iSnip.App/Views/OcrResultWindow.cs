@@ -8,14 +8,13 @@ using iSnip.Core.Imaging;
 using iSnip.Core.L10n;
 using iSnip.Core.Models;
 using iSnip.Core.Ocr;
-using WpfBrushes = System.Windows.Media.Brushes;
 using WpfKey = System.Windows.Input.Key;
+using WpfOrientation = System.Windows.Controls.Orientation;
 
 namespace iSnip.App.Views;
 
 /// <summary>
-/// Dual-pane Offline OCR, QR Code Link Opener & Zero-API-Key Translation floating window.
-/// Supports Ctrl+Enter re-translate, Ctrl+Shift+C copy translation, Esc close.
+/// Magpie Dual-Pane Offline OCR, QR Code Link Opener & Translation Floating Window.
 /// </summary>
 public sealed class OcrResultWindow : Window
 {
@@ -25,8 +24,7 @@ public sealed class OcrResultWindow : Window
     private readonly System.Windows.Controls.TextBox _translatedBox;
     private readonly Border _translationPane;
     private readonly TextBlock _metaLabel;
-    private readonly System.Windows.Controls.Button _openQrBtn;
-    private readonly System.Windows.Controls.ComboBox _langCombo;
+    private readonly Border _openQrBtn;
     private string? _detectedUrl;
 
     public OcrResultWindow(AppConfig config, PixelBufferRgba? sourceImage, string initialText = "", bool autoTranslate = false)
@@ -35,11 +33,12 @@ public sealed class OcrResultWindow : Window
         _sourceImage = sourceImage;
         var theme = MagpieTheme.Current;
 
-        Title = Strings.Tr("iSnip · 文字识别与翻译", "iSnip · OCR & Translation");
-        Width = autoTranslate ? 780 : 480;
-        Height = 420;
-        MinWidth = 400;
-        MinHeight = 300;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.CanResize;
+        Width = autoTranslate ? 800 : 500;
+        Height = 430;
+        MinWidth = 420;
+        MinHeight = 320;
         Topmost = true;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = theme.CanvasBg;
@@ -51,134 +50,118 @@ public sealed class OcrResultWindow : Window
             NativeMethods.ApplyWindows11WindowStyle(hwnd, theme.IsDark, rounded: true);
         };
 
-        // Top toolbar
-        var topBar = new DockPanel { Margin = new Thickness(14, 12, 14, 8) };
+        var titleBar = MagpieUiKit.CreateWindowTitleBar(
+            this, theme, Strings.Tr("文字识别与翻译", "OCR & Translation"), showMinimize: false);
 
-        _langCombo = new System.Windows.Controls.ComboBox
+        _sourceBox = MagpieUiKit.CreateStyledTextBox(theme, initialText, multiline: true, readOnly: false);
+        _translatedBox = MagpieUiKit.CreateStyledTextBox(theme, "", multiline: true, readOnly: true);
+
+        // Action bar
+        var actionDock = new DockPanel { Margin = new Thickness(16, 12, 16, 10) };
+        var leftBtns = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        if (sourceImage != null)
         {
-            Width = 115,
-            Height = 28,
-            Visibility = sourceImage != null ? Visibility.Visible : Visibility.Collapsed
-        };
-        foreach (var opt in Enum.GetValues<OcrLanguageOption>())
-            _langCombo.Items.Add(opt);
-        _langCombo.SelectedItem = _config.OcrLanguage;
-        _langCombo.SelectionChanged += async (_, _) =>
-        {
-            if (_langCombo.SelectedItem is OcrLanguageOption opt && _sourceImage != null)
+            var langSeg = MagpieUiKit.CreateSegmentedControl(theme,
+            [
+                (OcrLanguageOption.Auto, Strings.Tr("自动", "Auto")),
+                (OcrLanguageOption.ZhHans, "中"),
+                (OcrLanguageOption.English, "EN"),
+                (OcrLanguageOption.Japanese, "日")
+            ], _config.OcrLanguage, async opt =>
             {
                 _config.OcrLanguage = opt;
                 _config.Save();
                 await RunOcrAsync();
-            }
-        };
+            });
+            langSeg.Margin = new Thickness(0, 0, 8, 0);
+            leftBtns.Children.Add(langSeg);
+        }
 
-        var copySrcBtn = MakeButton(Strings.Tr("复制原文", "Copy"), () =>
+        var copySrcBtn = MagpieUiKit.CreateOutlineButton(theme, Strings.Tr("复制原文", "Copy"), () =>
         {
-            var txt = _sourceBox?.Text;
-            if (!string.IsNullOrEmpty(txt))
+            if (!string.IsNullOrEmpty(_sourceBox.Text))
             {
-                System.Windows.Clipboard.SetText(txt);
+                System.Windows.Clipboard.SetText(_sourceBox.Text);
                 ToastNotificationWindow.Show(Strings.Tr("已复制识别文字", "Copied OCR text"));
             }
-        });
+        }, iconPath: MagpieIcons.Copy, height: 28);
+        copySrcBtn.Margin = new Thickness(0, 0, 6, 0);
+        leftBtns.Children.Add(copySrcBtn);
 
-        var translateBtn = MakeButton(Strings.Tr("翻译", "Translate"), async () => await RunTranslateAsync(), accent: true);
+        var translateBtn = MagpieUiKit.CreateSolidButton(theme, Strings.Tr("翻译", "Translate"), async () => await RunTranslateAsync(), iconPath: MagpieIcons.Translate, height: 28);
+        translateBtn.Margin = new Thickness(0, 0, 6, 0);
+        leftBtns.Children.Add(translateBtn);
 
-        _openQrBtn = MakeButton(Strings.Tr("打开二维码链接", "Open QR Link"), () =>
+        _openQrBtn = MagpieUiKit.CreateOutlineButton(theme, Strings.Tr("打开链接", "Open URL"), () =>
         {
             if (!string.IsNullOrEmpty(_detectedUrl))
                 StartupAndUpdateService.OpenUrl(_detectedUrl);
-        });
+        }, iconPath: MagpieIcons.Link, height: 28);
         _openQrBtn.Visibility = Visibility.Collapsed;
+        leftBtns.Children.Add(_openQrBtn);
 
-        var leftControls = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
-        leftControls.Children.Add(_langCombo);
-        leftControls.Children.Add(copySrcBtn);
-        leftControls.Children.Add(translateBtn);
-        leftControls.Children.Add(_openQrBtn);
-        DockPanel.SetDock(leftControls, Dock.Left);
-        topBar.Children.Add(leftControls);
+        DockPanel.SetDock(leftBtns, Dock.Left);
+        actionDock.Children.Add(leftBtns);
 
         _metaLabel = new TextBlock
         {
             Foreground = theme.InkSecondary,
+            FontFamily = MagpieTheme.UiFont,
             FontSize = 11.5,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = System.Windows.HorizontalAlignment.Right
         };
-        topBar.Children.Add(_metaLabel);
-
-        // Source text pane
-        _sourceBox = new System.Windows.Controls.TextBox
-        {
-            Text = initialText,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = theme.CardBg,
-            Foreground = theme.InkPrimary,
-            CaretBrush = theme.InkPrimary,
-            BorderBrush = theme.CardBorder,
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12),
-            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI"),
-            FontSize = 14
-        };
+        actionDock.Children.Add(_metaLabel);
 
         // Translation pane
-        _translatedBox = new System.Windows.Controls.TextBox
-        {
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = theme.SubtleSurface,
-            Foreground = theme.InkPrimary,
-            BorderBrush = theme.CardBorder,
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12),
-            FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI"),
-            FontSize = 14
-        };
-
-        var copyTransBtn = MakeButton(Strings.Tr("复制译文 (Ctrl+Shift+C)", "Copy Translation"), () =>
+        var copyTransBtn = MagpieUiKit.CreateOutlineButton(theme, Strings.Tr("复制译文 (Ctrl+Shift+C)", "Copy Translation"), () =>
         {
             if (!string.IsNullOrEmpty(_translatedBox.Text))
             {
                 System.Windows.Clipboard.SetText(_translatedBox.Text);
                 ToastNotificationWindow.Show(Strings.Tr("已复制译文", "Copied translation"));
             }
-        });
+        }, iconPath: MagpieIcons.Copy, height: 28);
         copyTransBtn.HorizontalAlignment = System.Windows.HorizontalAlignment.Right;
         copyTransBtn.Margin = new Thickness(0, 8, 0, 0);
 
-        var transStack = new DockPanel();
+        var transDock = new DockPanel();
         DockPanel.SetDock(copyTransBtn, Dock.Bottom);
-        transStack.Children.Add(copyTransBtn);
-        transStack.Children.Add(_translatedBox);
+        transDock.Children.Add(copyTransBtn);
+        transDock.Children.Add(WrapTextCard(theme, _translatedBox));
 
         _translationPane = new Border
         {
-            Margin = new Thickness(10, 0, 0, 0),
+            Margin = new Thickness(12, 0, 0, 0),
+            Width = 350,
             Visibility = autoTranslate ? Visibility.Visible : Visibility.Collapsed,
-            Child = transStack
+            Child = transDock
         };
 
-        var grid = new Grid { Margin = new Thickness(14, 0, 14, 14) };
+        var grid = new Grid { Margin = new Thickness(16, 0, 16, 16) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(_sourceBox, 0);
+        var srcCard = WrapTextCard(theme, _sourceBox);
+        Grid.SetColumn(srcCard, 0);
         Grid.SetColumn(_translationPane, 1);
-        _translationPane.Width = 340;
-        grid.Children.Add(_sourceBox);
+        grid.Children.Add(srcCard);
         grid.Children.Add(_translationPane);
 
-        var root = new DockPanel();
-        DockPanel.SetDock(topBar, Dock.Top);
-        root.Children.Add(topBar);
-        root.Children.Add(grid);
-        Content = root;
+        var outerDock = new DockPanel();
+        DockPanel.SetDock(titleBar, Dock.Top);
+        DockPanel.SetDock(actionDock, Dock.Top);
+        outerDock.Children.Add(titleBar);
+        outerDock.Children.Add(actionDock);
+        outerDock.Children.Add(grid);
+
+        Content = new Border
+        {
+            Background = theme.CanvasBg,
+            BorderBrush = theme.CardBorder,
+            BorderThickness = new Thickness(1),
+            Child = outerDock
+        };
 
         PreviewKeyDown += async (_, e) =>
         {
@@ -196,45 +179,45 @@ public sealed class OcrResultWindow : Window
 
         ContentRendered += async (_, _) =>
         {
-            if (_sourceImage != null)
-                await RunOcrAsync();
-            else
-                UpdateQrLink(_sourceBox.Text);
+            if (_sourceImage != null) await RunOcrAsync();
+            else UpdateQrLink(_sourceBox.Text);
 
             if (autoTranslate && !string.IsNullOrWhiteSpace(_sourceBox.Text))
                 await RunTranslateAsync();
         };
     }
 
-    private static System.Windows.Controls.Button MakeButton(string text, Action onClick, bool accent = false)
+    private static Border WrapTextCard(MagpieTheme theme, System.Windows.Controls.TextBox box)
     {
-        var theme = MagpieTheme.Current;
-        var b = new System.Windows.Controls.Button
+        box.BorderThickness = new Thickness(0);
+        box.Background = System.Windows.Media.Brushes.Transparent;
+        return new Border
         {
-            Content = text,
-            Height = 28,
-            Padding = new Thickness(10, 0, 10, 0),
-            Margin = new Thickness(4, 0, 4, 0),
-            Background = accent ? theme.Accent : theme.CardBg,
-            Foreground = accent ? WpfBrushes.White : theme.InkPrimary,
+            Background = theme.CardBg,
             BorderBrush = theme.CardBorder,
             BorderThickness = new Thickness(1),
-            FontSize = 12,
-            Cursor = System.Windows.Input.Cursors.Hand
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(2),
+            Child = box
         };
-        b.Click += (_, _) => onClick();
-        return b;
+    }
+
+    public void SetPreviewTranslationForSnapshot(string translated, string meta)
+    {
+        _translationPane.Visibility = Visibility.Visible;
+        _translatedBox.Text = translated;
+        _metaLabel.Text = meta;
     }
 
     private async Task RunOcrAsync()
     {
         if (_sourceImage == null) return;
-        _metaLabel.Text = Strings.Tr("离线识别中…", "Recognizing offline...");
+        _metaLabel.Text = Strings.Tr("端侧离线识别中…", "Recognizing offline...");
         try
         {
             var res = await WindowsOcrService.RecognizeAsync(_sourceImage, _config.OcrLanguage, _config.OcrMergeParagraphLines);
             _sourceBox.Text = res.Text;
-            _metaLabel.Text = Strings.Tr($"离线 OCR ({res.LanguageUsed})", $"Offline OCR ({res.LanguageUsed})");
+            _metaLabel.Text = Strings.Tr($"离线 OCR · {res.LanguageUsed}", $"Offline OCR · {res.LanguageUsed}");
             UpdateQrLink(res.QrCodeText ?? res.Text);
         }
         catch (Exception ex)
@@ -266,7 +249,7 @@ public sealed class OcrResultWindow : Window
         if (_translationPane.Visibility != Visibility.Visible)
         {
             _translationPane.Visibility = Visibility.Visible;
-            Width = Math.Max(Width, 780);
+            Width = Math.Max(Width, 800);
         }
 
         _translatedBox.Text = Strings.Tr("翻译中…", "Translating...");
@@ -274,7 +257,7 @@ public sealed class OcrResultWindow : Window
         {
             var (translated, provider) = await TranslationService.TranslateAsync(src, _config);
             _translatedBox.Text = translated;
-            _metaLabel.Text = Strings.Tr($"译文来源：{provider}（Ctrl+Enter 重译）", $"Via {provider} (Ctrl+Enter)");
+            _metaLabel.Text = Strings.Tr($"{provider} · Ctrl+Enter 重译", $"{provider} · Ctrl+Enter");
         }
         catch (Exception ex)
         {

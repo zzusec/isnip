@@ -42,6 +42,14 @@ public partial class App : WpfApplication
             return;
         }
 
+        var snapIdx = Array.FindIndex(e.Args, a => a.Equals("--ui-snapshot", StringComparison.OrdinalIgnoreCase));
+        if (snapIdx >= 0 && snapIdx + 1 < e.Args.Length)
+        {
+            var code = await RunUiSnapshotExportAsync(e.Args[snapIdx + 1]);
+            Shutdown(code);
+            return;
+        }
+
         _singleInstanceMutex = new Mutex(true, "Local\\iSnipWindowsSingleInstance_v1", out var createdNew);
         if (!createdNew)
         {
@@ -51,6 +59,7 @@ public partial class App : WpfApplication
 
         _config = AppConfig.Load();
         Strings.Current = _config.Language;
+        MagpieTheme.Mode = _config.ThemeMode;
 
         _hotkeys = new GlobalHotkeyService();
         _hotkeys.HotkeyPressed += OnHotkeyPressed;
@@ -100,12 +109,25 @@ public partial class App : WpfApplication
 
     private ContextMenuStrip BuildTrayMenu()
     {
-        var menu = new ContextMenuStrip();
+        var dark = MagpieTheme.Current.IsDark;
+        var menu = new ContextMenuStrip
+        {
+            ShowImageMargin = false,
+            Font = new Font("Microsoft YaHei UI", 9.5f),
+            BackColor = dark ? Color.FromArgb(28, 28, 32) : Color.FromArgb(252, 252, 253),
+            ForeColor = dark ? Color.FromArgb(244, 244, 246) : Color.FromArgb(24, 24, 27),
+            Renderer = new MagpieTrayMenuRenderer(dark),
+            Padding = new Padding(4, 5, 4, 5)
+        };
 
         ToolStripMenuItem Item(string title, Action onClick, string? shortcut = null)
         {
-            var text = string.IsNullOrEmpty(shortcut) ? title : $"{title}  ({shortcut})";
-            var mi = new ToolStripMenuItem(text);
+            var mi = new ToolStripMenuItem(title)
+            {
+                ShortcutKeyDisplayString = shortcut ?? "",
+                ForeColor = menu.ForeColor,
+                Padding = new Padding(6, 4, 6, 4)
+            };
             mi.Click += (_, _) => Dispatcher.Invoke(onClick);
             return mi;
         }
@@ -122,11 +144,45 @@ public partial class App : WpfApplication
         menu.Items.Add(Item(Strings.Tr("图片识字…", "OCR Image File..."), OpenImageFileForOcr));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(Item(Strings.Tr("剪贴板置顶贴图", "Pin from Clipboard"), PinFromClipboard, hk.PinClipboard.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("打开默认保存目录", "Open Save Folder"), () => StartupAndUpdateService.OpenUrl(_config.ResolveSaveDirectory())));
+        menu.Items.Add(Item(Strings.Tr("打开保存目录", "Open Save Folder"), () => StartupAndUpdateService.OpenUrl(_config.ResolveSaveDirectory())));
         menu.Items.Add(Item(Strings.Tr("设置…", "Settings..."), OpenSettings));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(Item(Strings.Tr("退出 iSnip", "Quit iSnip"), QuitApp));
         return menu;
+    }
+
+    private sealed class MagpieTrayMenuRenderer : ToolStripProfessionalRenderer
+    {
+        private readonly bool _dark;
+        public MagpieTrayMenuRenderer(bool dark) : base(new MagpieColorTable(dark)) => _dark = dark;
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (e.Item.Selected)
+            {
+                var r = new Rectangle(4, 1, e.Item.Width - 8, e.Item.Height - 2);
+                using var b = new SolidBrush(_dark ? Color.FromArgb(46, 46, 56) : Color.FromArgb(234, 234, 240));
+                e.Graphics.FillRectangle(b, r);
+            }
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            var y = e.Item.Height / 2;
+            using var p = new Pen(_dark ? Color.FromArgb(44, 44, 52) : Color.FromArgb(234, 234, 238));
+            e.Graphics.DrawLine(p, 10, y, e.Item.Width - 10, y);
+        }
+    }
+
+    private sealed class MagpieColorTable : ProfessionalColorTable
+    {
+        private readonly bool _dark;
+        public MagpieColorTable(bool dark) => _dark = dark;
+        public override Color ToolStripDropDownBackground => _dark ? Color.FromArgb(28, 28, 32) : Color.FromArgb(252, 252, 253);
+        public override Color MenuBorder => _dark ? Color.FromArgb(52, 52, 62) : Color.FromArgb(224, 224, 232);
+        public override Color ImageMarginGradientBegin => ToolStripDropDownBackground;
+        public override Color ImageMarginGradientMiddle => ToolStripDropDownBackground;
+        public override Color ImageMarginGradientEnd => ToolStripDropDownBackground;
     }
 
     private void RebuildTrayMenu()
@@ -433,6 +489,75 @@ public partial class App : WpfApplication
             var errFile = Path.Combine(Path.GetTempPath(), "isnip-smoke-result.txt");
             File.WriteAllText(errFile, $"[FAIL] {ex}");
             Console.Error.WriteLine($"[FAIL] {ex}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunUiSnapshotExportAsync(string outDir)
+    {
+        try
+        {
+            Directory.CreateDirectory(outDir);
+            var cfg = new AppConfig { Language = AppLanguage.ZhHans, ThemeMode = AppThemeMode.Dark };
+            Strings.Current = cfg.Language;
+
+            static void SaveElementPng(UIElement el, int w, int h, string file)
+            {
+                el.Measure(new System.Windows.Size(w, h));
+                el.Arrange(new Rect(0, 0, w, h));
+                el.UpdateLayout();
+                var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(w, h, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                rtb.Render(el);
+                var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
+                using var fs = File.Create(file);
+                enc.Save(fs);
+            }
+
+            // 1. Dark Settings - General
+            MagpieTheme.Mode = AppThemeMode.Dark;
+            var darkSet = new SettingsWindow(cfg, () => { });
+            darkSet.Show();
+            await Task.Delay(250);
+            SaveElementPng((UIElement)darkSet.Content, 860, 620, Path.Combine(outDir, "settings-dark-general.png"));
+
+            // 2. Dark Settings - Output & Compression
+            darkSet.SelectTab(1);
+            await Task.Delay(150);
+            SaveElementPng((UIElement)darkSet.Content, 860, 620, Path.Combine(outDir, "settings-dark-output.png"));
+            darkSet.Close();
+
+            // 3. Light Settings - Hotkeys
+            cfg.ThemeMode = AppThemeMode.Light;
+            MagpieTheme.Mode = AppThemeMode.Light;
+            var lightSet = new SettingsWindow(cfg, () => { });
+            lightSet.SelectTab(3);
+            lightSet.Show();
+            await Task.Delay(250);
+            SaveElementPng((UIElement)lightSet.Content, 860, 620, Path.Combine(outDir, "settings-light-hotkeys.png"));
+            lightSet.Close();
+
+            // 4. OCR & Translation dual-pane window (Dark)
+            MagpieTheme.Mode = AppThemeMode.Dark;
+            var ocrWin = new OcrResultWindow(
+                cfg,
+                null,
+                initialText: "iSnip is a fast, native screenshot, longshot, screen recording and offline OCR tool.",
+                autoTranslate: false);
+            ocrWin.Width = 800;
+            ocrWin.SetPreviewTranslationForSnapshot(
+                "iSnip 是一款极速、原生的截图标注、长截图、屏幕录像与端侧离线文字识别工具。",
+                "Microsoft Edge · Ctrl+Enter 重译");
+            ocrWin.Show();
+            await Task.Delay(250);
+            SaveElementPng((UIElement)ocrWin.Content, 800, 430, Path.Combine(outDir, "ocr-translate-dark.png"));
+            ocrWin.Close();
+
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            File.WriteAllText(Path.Combine(outDir, "snapshot-error.txt"), ex.ToString());
             return 1;
         }
     }

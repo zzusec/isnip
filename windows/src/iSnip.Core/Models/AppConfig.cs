@@ -124,12 +124,20 @@ public sealed class HotkeyConfig
     public HotkeyBinding PinBorderToggle { get; set; } = new(0x72, WinHotkeyModifiers.Control);  // Ctrl+F3
 }
 
+public enum AppThemeMode
+{
+    FollowSystem,
+    Light,
+    Dark
+}
+
 public sealed class AppConfig
 {
     public const string CurrentVersion = "0.3.22";
     public const string UpdateRepository = "zzusec/isnip";
 
     public AppLanguage Language { get; set; } = AppLanguage.System;
+    public AppThemeMode ThemeMode { get; set; } = AppThemeMode.FollowSystem;
     public bool LaunchAtLogin { get; set; } = false;
     public bool AutoCheckUpdates { get; set; } = true;
     public bool ShowToastNotifications { get; set; } = true;

@@ -24,28 +24,40 @@ public sealed class ToastNotificationWindow : Window
         SizeToContent = SizeToContent.WidthAndHeight;
         ResizeMode = ResizeMode.NoResize;
 
+        var row = new StackPanel
+        {
+            Orientation = System.Windows.Controls.Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var mark = MagpieIcons.CreateBrandMark(theme.InkPrimary, 14);
+        if (mark is FrameworkElement mfe) mfe.Margin = new Thickness(0, 0, 9, 0);
+        row.Children.Add(mark);
+        row.Children.Add(new TextBlock
+        {
+            Text = message,
+            Foreground = theme.InkPrimary,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
         Content = new Border
         {
-            Background = theme.CardBg,
-            BorderBrush = theme.CardBorder,
+            Background = theme.FloatingBarBg,
+            BorderBrush = theme.FloatingBarBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(16, 10, 16, 10),
+            Padding = new Thickness(14, 9, 16, 9),
+            Margin = new Thickness(12),
             Effect = new System.Windows.Media.Effects.DropShadowEffect
             {
-                BlurRadius = 18,
-                ShadowDepth = 4,
-                Opacity = 0.22,
+                BlurRadius = 20,
+                ShadowDepth = 5,
+                Opacity = 0.24,
                 Color = Colors.Black
             },
-            Child = new TextBlock
-            {
-                Text = message,
-                Foreground = theme.InkPrimary,
-                FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI, Segoe UI"),
-                FontSize = 13,
-                FontWeight = FontWeights.Medium
-            }
+            Child = row
         };
 
         Loaded += (_, _) =>
@@ -54,8 +66,8 @@ public sealed class ToastNotificationWindow : Window
             NativeMethods.SetClickThrough(hwnd, true);
             NativeMethods.SetWindowDisplayAffinity(hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
             var area = SystemParameters.WorkArea;
-            Left = area.Right - ActualWidth - 20;
-            Top = area.Bottom - ActualHeight - 20;
+            Left = area.Right - ActualWidth - 10;
+            Top = area.Bottom - ActualHeight - 10;
         };
     }
 

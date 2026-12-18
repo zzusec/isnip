@@ -9,16 +9,12 @@ using iSnip.App.Services;
 using iSnip.Core.Imaging;
 using iSnip.Core.L10n;
 using iSnip.Core.Models;
-using MediaColor = System.Windows.Media.Color;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfKey = System.Windows.Input.Key;
+using WpfOrientation = System.Windows.Controls.Orientation;
 
 namespace iSnip.App.Views;
 
-/// <summary>
-/// Auto-scrolling long screenshot overlay with real-time stitching preview, 3 speed presets,
-/// Space pause/resume, Ctrl+Z segment undo, and automatic bottom detection.
-/// </summary>
 public sealed class LongshotOverlayWindow : Window
 {
     private readonly AppConfig _config;
@@ -27,8 +23,8 @@ public sealed class LongshotOverlayWindow : Window
     private readonly DispatcherTimer _timer;
     private readonly TextBlock _statusText;
     private readonly System.Windows.Controls.Image _previewImage;
-    private readonly System.Windows.Controls.Button _pauseBtn;
-    private readonly System.Windows.Controls.Button _speedBtn;
+    private readonly Border _pauseBtn;
+    private readonly Border _speedBtn;
     private bool _isPaused;
     private LongshotSpeed _speed;
 
@@ -50,32 +46,36 @@ public sealed class LongshotOverlayWindow : Window
 
         _statusText = new TextBlock
         {
-            Text = Strings.Tr("正在自动滚动拼接…", "Auto-scrolling & stitching..."),
+            Text = Strings.Tr("自动滚动拼接中…", "Auto-scrolling..."),
             Foreground = theme.InkPrimary,
-            FontSize = 12,
+            FontFamily = MagpieTheme.MonoFont,
+            FontSize = 11.5,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(6, 0, 10, 0)
         };
 
-        _pauseBtn = MakeBarButton(Strings.Tr("暂停 (Space)", "Pause (Space)"), TogglePause);
-        _speedBtn = MakeBarButton(SpeedLabel(_speed), CycleSpeed);
-        var undoBtn = MakeBarButton(Strings.Tr("回退 (Ctrl+Z)", "Undo"), () =>
+        _pauseBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Pause, Strings.Tr("暂停/继续 (Space)", "Pause/Resume (Space)"), TogglePause, size: 28, iconSize: 14);
+        _speedBtn = MagpieUiKit.CreateOutlineButton(theme, SpeedLabel(_speed), CycleSpeed, height: 28);
+        _speedBtn.Margin = new Thickness(4, 0, 4, 0);
+        var undoBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Undo, Strings.Tr("回退一段 (Ctrl+Z)", "Undo Segment (Ctrl+Z)"), () =>
         {
             if (_stitcher.UndoLastSegment()) RefreshPreview();
-        });
-        var doneBtn = MakeBarButton(Strings.Tr("完成", "Done"), FinishAndEmit, accent: true);
-        var cancelBtn = MakeBarButton(Strings.Tr("取消", "Cancel"), Close);
+        }, size: 28, iconSize: 14);
+        var doneBtn = MagpieUiKit.CreateSolidButton(theme, Strings.Tr("完成", "Done"), FinishAndEmit, iconPath: MagpieIcons.Check, height: 28);
+        doneBtn.Margin = new Thickness(6, 0, 4, 0);
+        var cancelBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Close, Strings.Tr("取消 (Esc)", "Cancel (Esc)"), Close, iconColor: theme.InkSecondary, size: 28, iconSize: 12);
 
         var controlBar = new Border
         {
-            Background = theme.CardBg,
-            BorderBrush = theme.CardBorder,
+            Background = theme.FloatingBarBg,
+            BorderBrush = theme.FloatingBarBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(11),
             Padding = new Thickness(8, 5, 8, 5),
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 20, ShadowDepth = 5, Opacity = 0.26, Color = Colors.Black },
             Child = new StackPanel
             {
-                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                Orientation = WpfOrientation.Horizontal,
                 Children = { _statusText, _pauseBtn, _speedBtn, undoBtn, doneBtn, cancelBtn }
             }
         };
@@ -83,23 +83,24 @@ public sealed class LongshotOverlayWindow : Window
         _previewImage = new System.Windows.Controls.Image
         {
             Stretch = Stretch.Uniform,
-            MaxWidth = 140,
+            MaxWidth = 148,
             MaxHeight = 360
         };
 
         var previewCard = new Border
         {
-            Background = theme.CardBg,
-            BorderBrush = theme.CardBorder,
+            Background = theme.FloatingBarBg,
+            BorderBrush = theme.FloatingBarBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(4),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(5),
             Margin = new Thickness(0, 0, 0, 8),
             HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.24, Color = Colors.Black },
             Child = _previewImage
         };
 
-        var root = new StackPanel { Margin = new Thickness(6) };
+        var root = new StackPanel { Margin = new Thickness(10) };
         root.Children.Add(previewCard);
         root.Children.Add(controlBar);
         Content = root;
@@ -111,7 +112,6 @@ public sealed class LongshotOverlayWindow : Window
         Loaded += (_, _) =>
         {
             var hwnd = new WindowInteropHelper(this).Handle;
-            // Exclude our own overlay & preview from screen capture!
             NativeMethods.SetWindowDisplayAffinity(hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
 
             var area = SystemParameters.WorkArea;
@@ -137,25 +137,6 @@ public sealed class LongshotOverlayWindow : Window
         Closed += (_, _) => _timer.Stop();
     }
 
-    private static System.Windows.Controls.Button MakeBarButton(string text, Action onClick, bool accent = false)
-    {
-        var theme = MagpieTheme.Current;
-        var b = new System.Windows.Controls.Button
-        {
-            Content = text,
-            Height = 26,
-            Padding = new Thickness(8, 0, 8, 0),
-            Margin = new Thickness(3, 0, 3, 0),
-            Background = accent ? theme.Accent : theme.SubtleSurface,
-            Foreground = accent ? WpfBrushes.White : theme.InkPrimary,
-            BorderThickness = new Thickness(0),
-            FontSize = 11.5,
-            Cursor = System.Windows.Input.Cursors.Hand
-        };
-        b.Click += (_, _) => onClick();
-        return b;
-    }
-
     private static TimeSpan IntervalForSpeed(LongshotSpeed s) => s switch
     {
         LongshotSpeed.Slow => TimeSpan.FromMilliseconds(460),
@@ -165,17 +146,16 @@ public sealed class LongshotOverlayWindow : Window
 
     private static string SpeedLabel(LongshotSpeed s) => s switch
     {
-        LongshotSpeed.Slow => Strings.Tr("速度: 慢", "Speed: Slow"),
-        LongshotSpeed.Fast => Strings.Tr("速度: 快", "Speed: Fast"),
-        _ => Strings.Tr("速度: 标准", "Speed: Normal")
+        LongshotSpeed.Slow => Strings.Tr("慢速", "Slow"),
+        LongshotSpeed.Fast => Strings.Tr("快速", "Fast"),
+        _ => Strings.Tr("标准", "Normal")
     };
 
     private void TogglePause()
     {
         _isPaused = !_isPaused;
-        _pauseBtn.Content = _isPaused
-            ? Strings.Tr("继续 (Space)", "Resume (Space)")
-            : Strings.Tr("暂停 (Space)", "Pause (Space)");
+        var theme = MagpieTheme.Current;
+        _pauseBtn.Child = MagpieIcons.CreateIcon(_isPaused ? MagpieIcons.Play : MagpieIcons.Pause, theme.InkPrimary, 14, 1.7);
     }
 
     private void CycleSpeed()
@@ -186,7 +166,8 @@ public sealed class LongshotOverlayWindow : Window
             LongshotSpeed.Normal => LongshotSpeed.Fast,
             _ => LongshotSpeed.Slow
         };
-        _speedBtn.Content = SpeedLabel(_speed);
+        if (_speedBtn.Child is StackPanel sp && sp.Children.OfType<TextBlock>().FirstOrDefault() is TextBlock tb)
+            tb.Text = SpeedLabel(_speed);
         _timer.Interval = IntervalForSpeed(_speed);
         _config.LongshotSpeed = _speed;
         _config.Save();
@@ -202,8 +183,6 @@ public sealed class LongshotOverlayWindow : Window
     private void StepScrollAndStitch()
     {
         if (_isPaused) return;
-
-        // Place cursor at center of region and send smooth downward wheel notch
         var cx = _region.X + _region.Width / 2;
         var cy = _region.Y + _region.Height / 2;
         NativeMethods.SetCursorPos(cx, cy);
@@ -215,7 +194,6 @@ public sealed class LongshotOverlayWindow : Window
         };
         NativeMethods.SendMouseWheel(wheelDelta);
 
-        // Let target window repaint before grabbing frame
         Thread.Sleep(110);
         var frame = ScreenCaptureService.CaptureRegionPixels(_region.X, _region.Y, _region.Width, _region.Height);
         _stitcher.AppendFrame(frame);
@@ -231,12 +209,9 @@ public sealed class LongshotOverlayWindow : Window
 
     private void RefreshPreview()
     {
-        _statusText.Text = Strings.Tr(
-            $"已拼接 {_stitcher.Width}×{_stitcher.TotalHeight}px ({_stitcher.SegmentCount}段)",
-            $"Stitched {_stitcher.Width}×{_stitcher.TotalHeight}px ({_stitcher.SegmentCount} segs)");
+        _statusText.Text = $"{_stitcher.Width}×{_stitcher.TotalHeight}px · {_stitcher.SegmentCount}";
         var img = _stitcher.BuildResult();
-        if (img != null)
-            _previewImage.Source = ScreenCaptureService.ToBitmapSource(img);
+        if (img != null) _previewImage.Source = ScreenCaptureService.ToBitmapSource(img);
     }
 
     private void FinishAndEmit()
@@ -244,7 +219,6 @@ public sealed class LongshotOverlayWindow : Window
         _timer.Stop();
         var result = _stitcher.BuildResult();
         Close();
-        if (result != null)
-            Completed?.Invoke(result);
+        if (result != null) Completed?.Invoke(result);
     }
 }
