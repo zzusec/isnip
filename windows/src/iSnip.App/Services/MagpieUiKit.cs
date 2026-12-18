@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Shell;
 using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 using WpfBrushes = System.Windows.Media.Brushes;
@@ -12,11 +13,62 @@ using WpfOrientation = System.Windows.Controls.Orientation;
 namespace iSnip.App.Services;
 
 /// <summary>
-/// Custom Magpie WPF controls with zero default Windows 95/Vista gray chrome:
-/// ToggleSwitch, SegmentedControl, IconButton, SolidButton, OutlineButton, KeycapButton, WindowHeader.
+/// Custom Magpie WPF controls with crisp ClearType rendering, Win11 WindowChrome shadow/snap,
+/// SectionGroupRow headers, ToggleSwitch, SegmentedControl, and crisp vector buttons.
 /// </summary>
 public static class MagpieUiKit
 {
+    public static void ApplyCrispRenderingAndChrome(Window win, bool resizable = true, double captionHeight = 46)
+    {
+        win.UseLayoutRounding = true;
+        win.SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(win, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(win, TextRenderingMode.ClearType);
+        RenderOptions.SetBitmapScalingMode(win, BitmapScalingMode.HighQuality);
+
+        WindowChrome.SetWindowChrome(win, new WindowChrome
+        {
+            CaptionHeight = 0,
+            CornerRadius = new CornerRadius(12),
+            GlassFrameThickness = new Thickness(1),
+            ResizeBorderThickness = resizable ? new Thickness(6) : new Thickness(0),
+            UseAeroCaptionButtons = false
+        });
+    }
+
+    public static Border CreateSectionGroupRow(MagpieTheme theme, string title, string? trailingText = null)
+    {
+        var dp = new DockPanel();
+        if (!string.IsNullOrWhiteSpace(trailingText))
+        {
+            var trailing = new TextBlock
+            {
+                Text = trailingText,
+                Foreground = theme.InkTertiary,
+                FontFamily = MagpieTheme.MonoFont,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(trailing, Dock.Right);
+            dp.Children.Add(trailing);
+        }
+        dp.Children.Add(new TextBlock
+        {
+            Text = title,
+            Foreground = theme.InkSecondary,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        return new Border
+        {
+            Background = theme.SubtleSurface,
+            Padding = new Thickness(20, 7.5, 20, 7.5),
+            Child = dp
+        };
+    }
+
     public static Border CreateCard(MagpieTheme theme, double cornerRadius = 12, params UIElement[] rows)
     {
         var sp = new StackPanel();
@@ -32,6 +84,7 @@ public static class MagpieUiKit
             BorderBrush = theme.CardBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(cornerRadius),
+            ClipToBounds = true,
             Margin = new Thickness(0, 0, 0, 14),
             Child = sp
         };

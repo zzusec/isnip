@@ -43,6 +43,7 @@ public sealed class OcrResultWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = theme.CanvasBg;
         Foreground = theme.InkPrimary;
+        MagpieUiKit.ApplyCrispRenderingAndChrome(this, resizable: true);
 
         Loaded += (_, _) =>
         {

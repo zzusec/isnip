@@ -37,6 +37,8 @@ public sealed class CaptureOverlayWindow : Window
     private readonly CaptureCanvas _canvas;
     private readonly Border _toolbar;
     private readonly Border _subToolbar;
+    private readonly Border _hoverTooltipPill;
+    private readonly TextBlock _hoverTooltipText;
     private readonly List<Border> _toolButtons = [];
     private readonly List<(double WidthVal, Border Pill)> _strokeButtons = [];
     private readonly List<(RgbaColor Color, Border Ring)> _colorButtons = [];
@@ -88,10 +90,33 @@ public sealed class CaptureOverlayWindow : Window
         AllowsTransparency = false;
         Background = WpfBrushes.Black;
         Cursor = WpfCursors.Cross;
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
         var root = new Canvas();
         _canvas = new CaptureCanvas(this);
         root.Children.Add(_canvas);
+
+        _hoverTooltipText = new TextBlock
+        {
+            Foreground = WpfBrushes.White,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 11,
+            FontWeight = FontWeights.Medium
+        };
+        _hoverTooltipPill = new Border
+        {
+            Background = new SolidColorBrush(MediaColor.FromArgb(232, 20, 20, 25)),
+            BorderBrush = new SolidColorBrush(MediaColor.FromArgb(75, 255, 255, 255)),
+            BorderThickness = new Thickness(0.8),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 3.5, 8, 3.5),
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+            Child = _hoverTooltipText
+        };
 
         _toolbar = BuildMainToolbar();
         _toolbar.Visibility = Visibility.Collapsed;
@@ -100,6 +125,7 @@ public sealed class CaptureOverlayWindow : Window
         _subToolbar = BuildSubToolbar();
         _subToolbar.Visibility = Visibility.Collapsed;
         root.Children.Add(_subToolbar);
+        root.Children.Add(_hoverTooltipPill);
 
         _inlineTextBox = new System.Windows.Controls.TextBox
         {
@@ -147,6 +173,87 @@ public sealed class CaptureOverlayWindow : Window
     private WpfRect ToDipRect(ASRect px) => new(px.X / _dpiScaleX, px.Y / _dpiScaleY, px.Width / _dpiScaleX, px.Height / _dpiScaleY);
     private RgbaColor CurrentColor => _config.Swatches[Math.Clamp(_config.SelectedColorIndex, 0, _config.Swatches.Count - 1)];
 
+    private void ShowInstantHoverTip(Border anchor, string text)
+    {
+        _hoverTooltipText.Text = text;
+        _hoverTooltipPill.Visibility = Visibility.Visible;
+        _hoverTooltipPill.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+        var pos = anchor.TranslatePoint(new WpfPoint(anchor.ActualWidth * 0.5, 0), _canvas);
+        var tx = Math.Clamp(pos.X - _hoverTooltipPill.DesiredSize.Width * 0.5, 8, Math.Max(8, Width - _hoverTooltipPill.DesiredSize.Width - 8));
+        var ty = Math.Max(8, pos.Y - _hoverTooltipPill.DesiredSize.Height - 10);
+        Canvas.SetLeft(_hoverTooltipPill, tx);
+        Canvas.SetTop(_hoverTooltipPill, ty);
+    }
+
+    private void HideInstantHoverTip() => _hoverTooltipPill.Visibility = Visibility.Collapsed;
+
+    private Border MakeBarIcon(
+        MagpieTheme theme,
+        string iconPath,
+        string hoverLabel,
+        Action onClick,
+        Func<bool>? isActive = null,
+        System.Windows.Media.Brush? iconColor = null,
+        bool isCancel = false,
+        bool isConfirm = false)
+    {
+        var baseStroke = iconColor ?? theme.InkPrimary;
+        var pill = new Border
+        {
+            Width = 28,
+            Height = 28,
+            CornerRadius = new CornerRadius(6.5),
+            Margin = new Thickness(1.5, 0, 1.5, 0),
+            Background = WpfBrushes.Transparent,
+            BorderBrush = WpfBrushes.Transparent,
+            BorderThickness = new Thickness(1),
+            Cursor = WpfCursors.Hand,
+            Child = MagpieIcons.CreateIcon(iconPath, baseStroke, size: 14.5, strokeThickness: isConfirm ? 2.1 : 1.7)
+        };
+
+        void Sync(bool hovered)
+        {
+            var active = isActive?.Invoke() ?? false;
+            if (active)
+            {
+                pill.Background = theme.NavActivePill;
+                pill.BorderBrush = theme.FocusBorder;
+                pill.Child = MagpieIcons.CreateIcon(iconPath, theme.InkPrimary, size: 14.5, strokeThickness: 1.85);
+            }
+            else if (hovered && isCancel)
+            {
+                pill.Background = new SolidColorBrush(MediaColor.FromArgb(42, 239, 68, 68));
+                pill.BorderBrush = WpfBrushes.Transparent;
+                pill.Child = MagpieIcons.CreateIcon(iconPath, theme.Danger, size: 14, strokeThickness: 1.85);
+            }
+            else if (hovered && isConfirm)
+            {
+                pill.Background = new SolidColorBrush(MediaColor.FromArgb(44, 34, 197, 94));
+                pill.BorderBrush = WpfBrushes.Transparent;
+                pill.Child = MagpieIcons.CreateIcon(iconPath, theme.Success, size: 15, strokeThickness: 2.2);
+            }
+            else if (hovered)
+            {
+                pill.Background = theme.HoverSurface;
+                pill.BorderBrush = WpfBrushes.Transparent;
+                pill.Child = MagpieIcons.CreateIcon(iconPath, baseStroke, size: 14.5, strokeThickness: isConfirm ? 2.1 : 1.7);
+            }
+            else
+            {
+                pill.Background = WpfBrushes.Transparent;
+                pill.BorderBrush = WpfBrushes.Transparent;
+                pill.Child = MagpieIcons.CreateIcon(iconPath, baseStroke, size: 14.5, strokeThickness: isConfirm ? 2.1 : 1.7);
+            }
+        }
+
+        Sync(false);
+        pill.Tag = (Action)(() => Sync(false));
+        pill.MouseEnter += (_, _) => { Sync(true); ShowInstantHoverTip(pill, hoverLabel); };
+        pill.MouseLeave += (_, _) => { Sync(false); HideInstantHoverTip(); };
+        pill.MouseLeftButtonUp += (_, e) => { e.Handled = true; HideInstantHoverTip(); onClick(); Sync(true); };
+        return pill;
+    }
+
     private Border BuildMainToolbar()
     {
         var theme = MagpieTheme.Current;
@@ -155,11 +262,12 @@ public sealed class CaptureOverlayWindow : Window
         void AddSep() => panel.Children.Add(new Border
         {
             Width = 1,
-            Height = 18,
-            Margin = new Thickness(6, 0, 6, 0),
+            Height = 16,
+            Margin = new Thickness(5.5, 0, 5.5, 0),
             Background = theme.RowDivider
         });
 
+        // Zone 1: 10 Vector annotation tools (exact macOS 10-tool order)
         (AnnotationTool Tool, string Icon, string Key)[] tools =
         [
             (AnnotationTool.Rect, MagpieIcons.Rect, "tool.rect"),
@@ -169,70 +277,94 @@ public sealed class CaptureOverlayWindow : Window
             (AnnotationTool.Freehand, MagpieIcons.Freehand, "tool.freehand"),
             (AnnotationTool.Highlight, MagpieIcons.Highlight, "tool.highlight"),
             (AnnotationTool.Blur, MagpieIcons.Blur, "tool.blur"),
-            (AnnotationTool.Glow, MagpieIcons.Spotlight, "tool.glow"),
+            (AnnotationTool.Text, MagpieIcons.Text, "tool.text"),
             (AnnotationTool.Number, MagpieIcons.Counter, "tool.number"),
-            (AnnotationTool.Text, MagpieIcons.Text, "tool.text")
+            (AnnotationTool.Glow, MagpieIcons.Spotlight, "tool.glow")
         ];
 
         foreach (var (tool, icon, key) in tools)
         {
             if (!_config.IsToolbarSlotVisible(key)) continue;
             var t = tool;
-            var btn = MagpieUiKit.CreateIconButton(
-                theme,
-                icon,
-                $"{t.DisplayName()} ({((int)t + 1) % 10})",
-                () => SelectTool(t),
-                isActive: () => _activeTool == t,
-                size: 30,
-                iconSize: 15);
-            btn.Margin = new Thickness(1, 0, 1, 0);
+            var btn = MakeBarIcon(theme, icon, $"{t.DisplayName()} · {((int)t + 1) % 10}", () => SelectTool(t), isActive: () => _activeTool == t);
             _toolButtons.Add(btn);
             panel.Children.Add(btn);
         }
 
-        AddSep();
-        if (_config.IsToolbarSlotVisible("edit.undo"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Undo, Strings.Tr("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"), DoUndo));
-        if (_config.IsToolbarSlotVisible("edit.redo"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Redo, Strings.Tr("重做 (Ctrl+Shift+Z)", "Redo (Ctrl+Shift+Z)"), DoRedo));
-
+        // Zone 2: Pin / Undo / Redo / OCR
         AddSep();
         if (_config.IsToolbarSlotVisible("output.pin"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Pin, Strings.Tr("置顶贴图", "Pin"), CommitPin));
-        if (_config.IsToolbarSlotVisible("output.longshot"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Longshot, Strings.Tr("页面长截图 (S)", "Longshot (S)"), CommitLongshot));
-        if (_config.IsToolbarSlotVisible("output.record"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Record, Strings.Tr("屏幕录像 (V)", "Record (V)"), CommitRecord, iconColor: theme.Danger));
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Pin, Strings.Tr("置顶贴图", "Pin"), CommitPin));
+        if (_config.IsToolbarSlotVisible("edit.undo"))
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Undo, Strings.Tr("撤销 · Ctrl+Z", "Undo · Ctrl+Z"), DoUndo));
+        if (_config.IsToolbarSlotVisible("edit.redo"))
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Redo, Strings.Tr("重做 · Ctrl+Shift+Z", "Redo"), DoRedo));
         if (_config.IsToolbarSlotVisible("output.ocr"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Ocr, Strings.Tr("离线 OCR 识字 (T)", "Offline OCR (T)"), () => CommitOcr(false)));
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Ocr, Strings.Tr("离线 OCR · T", "Offline OCR · T"), () => CommitOcr(false)));
 
+        // Zone 3: Cancel / Longshot / Record / Save / Copy Checkmark (compact macOS single-pill rhythm)
         AddSep();
+        panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Close, Strings.Tr("取消 · Esc", "Cancel · Esc"), Close, isCancel: true));
+        if (_config.IsToolbarSlotVisible("output.longshot"))
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Longshot, Strings.Tr("页面长截图 · S", "Longshot · S"), CommitLongshot));
+        if (_config.IsToolbarSlotVisible("output.record"))
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Record, Strings.Tr("屏幕录像 · V", "Record · V"), CommitRecord, iconColor: theme.Danger));
         if (_config.IsToolbarSlotVisible("file.save"))
-            panel.Children.Add(MagpieUiKit.CreateIconButton(theme, MagpieIcons.Save, Strings.Tr("静默保存 (Ctrl+S) / Shift+Ctrl+S 另存为", "Silent Save (Ctrl+S)"), () => CommitSave(false)));
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Save, Strings.Tr("静默保存 · Ctrl+S", "Save · Ctrl+S"), () => CommitSave(false)));
         if (_config.IsToolbarSlotVisible("file.copy"))
-        {
-            var copyBtn = MagpieUiKit.CreateSolidButton(theme, Strings.Tr("复制", "Copy"), CommitCopy, iconPath: MagpieIcons.Check, height: 28);
-            copyBtn.Margin = new Thickness(4, 0, 1, 0);
-            panel.Children.Add(copyBtn);
-        }
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Check, Strings.Tr("复制完成 · Enter", "Copy · Enter"), CommitCopy, iconColor: theme.Success, isConfirm: true));
 
         return new Border
         {
             Background = theme.FloatingBarBg,
             BorderBrush = theme.FloatingBarBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(7, 5, 7, 5),
+            CornerRadius = new CornerRadius(9.5),
+            Padding = new Thickness(8, 4.5, 8, 4.5),
             Effect = new System.Windows.Media.Effects.DropShadowEffect
             {
-                BlurRadius = 22,
+                BlurRadius = 24,
                 ShadowDepth = 6,
-                Opacity = 0.28,
+                Opacity = 0.30,
                 Color = Colors.Black
             },
             Child = panel
         };
+    }
+
+    public void SetDemoSelectionForSnapshot(ASRect selection, AnnotationTool? activeTool = AnnotationTool.Rect)
+    {
+        _selection = selection;
+        _hasSelection = true;
+        _doc.AddItem(new AnnotationItem
+        {
+            Tool = AnnotationTool.Rect,
+            Start = new(selection.X + 46, selection.Y + 42),
+            End = new(selection.X + 270, selection.Y + 150),
+            Color = new(239, 68, 68),
+            StrokeWidth = 3,
+            CornerRadius = 6
+        });
+        _doc.AddItem(new AnnotationItem
+        {
+            Tool = AnnotationTool.Arrow,
+            Start = new(selection.X + 340, selection.Y + 185),
+            End = new(selection.X + 245, selection.Y + 125),
+            Color = new(10, 132, 255),
+            StrokeWidth = 3.5
+        });
+        _doc.AddItem(new AnnotationItem
+        {
+            Tool = AnnotationTool.Number,
+            Start = new(selection.X + 46, selection.Y + 42),
+            NumberValue = 1,
+            Color = new(239, 68, 68),
+            StrokeWidth = 3
+        });
+        _doc.SelectedId = null;
+        if (activeTool.HasValue) SelectTool(activeTool.Value);
+        else PositionToolbars();
+        _canvas.InvalidateVisual();
     }
 
     private Border BuildSubToolbar()

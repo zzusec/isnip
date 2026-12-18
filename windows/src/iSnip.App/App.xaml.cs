@@ -514,44 +514,53 @@ public partial class App : WpfApplication
                 enc.Save(fs);
             }
 
-            // 1. Dark Settings - General
+            // 1. Dark Settings - General (top horizontal pill tabs + search)
             MagpieTheme.Mode = AppThemeMode.Dark;
             var darkSet = new SettingsWindow(cfg, () => { });
             darkSet.Show();
             await Task.Delay(250);
-            SaveElementPng((UIElement)darkSet.Content, 860, 620, Path.Combine(outDir, "settings-dark-general.png"));
+            SaveElementPng((UIElement)darkSet.Content, 880, 640, Path.Combine(outDir, "settings-dark-general.png"));
 
-            // 2. Dark Settings - Output & Compression
-            darkSet.SelectTab(1);
+            // 2. Dark Settings - Toolbar Live Preview
+            darkSet.SelectTab(2);
             await Task.Delay(150);
-            SaveElementPng((UIElement)darkSet.Content, 860, 620, Path.Combine(outDir, "settings-dark-output.png"));
+            SaveElementPng((UIElement)darkSet.Content, 880, 640, Path.Combine(outDir, "settings-dark-toolbar.png"));
             darkSet.Close();
 
-            // 3. Light Settings - Hotkeys
+            // 3. Light Settings - Capture & Recording
             cfg.ThemeMode = AppThemeMode.Light;
             MagpieTheme.Mode = AppThemeMode.Light;
             var lightSet = new SettingsWindow(cfg, () => { });
-            lightSet.SelectTab(3);
+            lightSet.SelectTab(1);
             lightSet.Show();
             await Task.Delay(250);
-            SaveElementPng((UIElement)lightSet.Content, 860, 620, Path.Combine(outDir, "settings-light-hotkeys.png"));
+            SaveElementPng((UIElement)lightSet.Content, 880, 640, Path.Combine(outDir, "settings-light-capture.png"));
             lightSet.Close();
 
-            // 4. OCR & Translation dual-pane window (Dark)
+            // 4. Live Capture Overlay with 3-Zone floating toolbar + secondary style popover
+            cfg.ThemeMode = AppThemeMode.Dark;
             MagpieTheme.Mode = AppThemeMode.Dark;
-            var ocrWin = new OcrResultWindow(
-                cfg,
-                null,
-                initialText: "iSnip is a fast, native screenshot, longshot, screen recording and offline OCR tool.",
-                autoTranslate: false);
-            ocrWin.Width = 800;
-            ocrWin.SetPreviewTranslationForSnapshot(
-                "iSnip 是一款极速、原生的截图标注、长截图、屏幕录像与端侧离线文字识别工具。",
-                "Microsoft Edge · Ctrl+Enter 重译");
-            ocrWin.Show();
+            var demoW = 1040;
+            var demoH = 620;
+            var bg = new byte[demoW * demoH * 4];
+            for (var y = 0; y < demoH; y++)
+                for (var x = 0; x < demoW; x++)
+                {
+                    var i = (y * demoW + x) * 4;
+                    bg[i] = (byte)(36 + (x * 28) / demoW);
+                    bg[i + 1] = (byte)(40 + (y * 34) / demoH);
+                    bg[i + 2] = (byte)(52 + ((x + y) * 20) / (demoW + demoH));
+                    bg[i + 3] = 255;
+                }
+            var demoBuf = new PixelBufferRgba(demoW, demoH, bg);
+            var demoSnap = new ScreenSnapshot(0, 0, demoW, demoH, demoBuf, ScreenCaptureService.ToBitmapSource(demoBuf));
+            var capWin = new CaptureOverlayWindow(cfg, demoSnap, [], CaptureStartMode.Normal);
+            capWin.Show();
             await Task.Delay(250);
-            SaveElementPng((UIElement)ocrWin.Content, 800, 430, Path.Combine(outDir, "ocr-translate-dark.png"));
-            ocrWin.Close();
+            capWin.SetDemoSelectionForSnapshot(new ASRect(140, 90, 740, 340), AnnotationTool.Rect);
+            await Task.Delay(150);
+            SaveElementPng((UIElement)capWin.Content, demoW, demoH, Path.Combine(outDir, "capture-toolbar-dark.png"));
+            capWin.Close();
 
             return 0;
         }

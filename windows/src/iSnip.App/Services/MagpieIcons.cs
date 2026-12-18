@@ -51,6 +51,10 @@ public static class MagpieIcons
     public const string NavAbout = "M12,3 A9,9 0 1 0 12.01,3 Z M12,11 V16 M12,8 H12.01";
     public const string Speaker = "M4,10 H8 L13,6 V18 L8,14 H4 Z M16.5,9 A4.5,4.5 0 0 1 16.5,15 M19,6.5 A8,8 0 0 1 19,17.5";
     public const string Mic = "M12,4 A3,3 0 0 1 15,7 V12 A3,3 0 0 1 9,12 V7 A3,3 0 0 1 12,4 Z M6,11 A6,6 0 0 0 18,11 M12,17 V21 M9,21 H15";
+    public const string Search = "M11,4 A7,7 0 1 0 11.01,4 Z M16.5,16.5 L20.5,20.5";
+    public const string Refresh = "M20,12 A8,8 0 1 1 17.6,6.3 M20,4 V9 H15";
+    public const string Sun = "M12,7 A5,5 0 1 0 12.01,7 Z M12,2 V4 M12,20 V22 M4.9,4.9 L6.3,6.3 M17.7,17.7 L19.1,19.1 M2,12 H4 M20,12 H22 M4.9,19.1 L6.3,17.7 M17.7,6.3 L19.1,4.9";
+    public const string Moon = "M19,14.5 A7.5,7.5 0 1 1 9.5,5 A6,6 0 0 0 19,14.5 Z";
 
     public static UIElement CreateIcon(string pathData, MediaBrush stroke, double size = 15, double strokeThickness = 1.75)
     {
