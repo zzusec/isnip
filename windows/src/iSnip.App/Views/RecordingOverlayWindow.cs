@@ -22,6 +22,7 @@ public sealed class RecordingOverlayWindow : Window
     private readonly PixelRect _region;
     private readonly nint _targetHwnd;
     private readonly ScreenRecordingService _recorder = new();
+    private readonly RegionFrameIndicatorWindow _regionFrame;
 
     private readonly TextBlock _timerLabel;
     private readonly Border _startStopBtn;
@@ -61,6 +62,8 @@ public sealed class RecordingOverlayWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(6, 0, 10, 0)
         };
+
+        _regionFrame = new RegionFrameIndicatorWindow(screenRegion, isRecording: true);
 
         _fmtBtn = MakePillToggle(theme, _config.RecordingFormat.ToString().ToUpperInvariant(), true, ToggleFormat);
         _fpsBtn = MakePillToggle(theme, $"{_config.RecordingFps} FPS", true, ToggleFps);
@@ -125,6 +128,7 @@ public sealed class RecordingOverlayWindow : Window
 
         Loaded += (_, _) =>
         {
+            _regionFrame.Show();
             var hwnd = new WindowInteropHelper(this).Handle;
             NativeMethods.SetWindowDisplayAffinity(hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
             var area = SystemParameters.WorkArea;
@@ -149,6 +153,7 @@ public sealed class RecordingOverlayWindow : Window
 
         Closed += (_, _) =>
         {
+            try { _regionFrame.Close(); } catch { }
             TrayStatusChanged?.Invoke("iSnip");
             _recorder.Dispose();
         };

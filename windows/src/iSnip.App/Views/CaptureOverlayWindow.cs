@@ -42,7 +42,11 @@ public sealed class CaptureOverlayWindow : Window
     private readonly List<Border> _toolButtons = [];
     private readonly List<(double WidthVal, Border Pill)> _strokeButtons = [];
     private readonly List<(RgbaColor Color, Border Ring)> _colorButtons = [];
+    private Border? _undoBtn;
+    private Border? _redoBtn;
     private Border? _fillTogglePill;
+    private StackPanel? _colorGroupPanel;
+    private Border? _subSep1;
     private readonly System.Windows.Controls.TextBox _inlineTextBox;
     private readonly CaptureStartMode _startMode;
 
@@ -187,6 +191,7 @@ public sealed class CaptureOverlayWindow : Window
         };
 
         PreviewKeyDown += OnPreviewKeyDown;
+        Closed += (_, _) => AnnotationRendererWpf.ClearBlurCache();
     }
 
     private ASPoint ToPhysical(WpfPoint dip) => new(dip.X * _dpiScaleX, dip.Y * _dpiScaleY);
@@ -318,9 +323,15 @@ public sealed class CaptureOverlayWindow : Window
         if (_config.IsToolbarSlotVisible("output.pin"))
             panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Pin, Strings.Tr("置顶贴图", "Pin"), CommitPin));
         if (_config.IsToolbarSlotVisible("edit.undo"))
-            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Undo, Strings.Tr("撤销 · Ctrl+Z", "Undo · Ctrl+Z"), DoUndo));
+        {
+            _undoBtn = MakeBarIcon(theme, MagpieIcons.Undo, Strings.Tr("撤销 · Ctrl+Z", "Undo · Ctrl+Z"), DoUndo);
+            panel.Children.Add(_undoBtn);
+        }
         if (_config.IsToolbarSlotVisible("edit.redo"))
-            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Redo, Strings.Tr("重做 · Ctrl+Shift+Z", "Redo"), DoRedo));
+        {
+            _redoBtn = MakeBarIcon(theme, MagpieIcons.Redo, Strings.Tr("重做 · Ctrl+Shift+Z", "Redo"), DoRedo);
+            panel.Children.Add(_redoBtn);
+        }
         if (_config.IsToolbarSlotVisible("output.ocr"))
             panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Ocr, Strings.Tr("离线 OCR · T", "Offline OCR · T"), () => CommitOcr(false)));
 
@@ -437,9 +448,10 @@ public sealed class CaptureOverlayWindow : Window
             panel.Children.Add(pill);
         }
 
-        panel.Children.Add(new Border { Width = 1, Height = 16, Margin = new Thickness(6, 0, 6, 0), Background = theme.RowDivider });
+        _subSep1 = new Border { Width = 1, Height = 16, Margin = new Thickness(6, 0, 6, 0), Background = theme.RowDivider };
+        panel.Children.Add(_subSep1);
 
-        // Fill mode pill
+        // Fill mode pill (only shown for Rect / Ellipse)
         var fillText = new TextBlock
         {
             Text = Strings.Tr("填充", "Fill"),
@@ -475,6 +487,7 @@ public sealed class CaptureOverlayWindow : Window
         panel.Children.Add(_fillTogglePill);
 
         // Crisp circular color dots with double-ring active state
+        _colorGroupPanel = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         foreach (var col in ColorPalette.QuickColors)
         {
             var c = col;
@@ -512,8 +525,9 @@ public sealed class CaptureOverlayWindow : Window
                 RefreshSubToolbarStates();
             };
             _colorButtons.Add((c, ring));
-            panel.Children.Add(ring);
+            _colorGroupPanel.Children.Add(ring);
         }
+        panel.Children.Add(_colorGroupPanel);
 
         RefreshSubToolbarStates();
         return new Border
@@ -534,9 +548,26 @@ public sealed class CaptureOverlayWindow : Window
         };
     }
 
+    private void RefreshUndoRedoVisuals()
+    {
+        if (_undoBtn != null) _undoBtn.Opacity = _doc.CanUndo ? 1.0 : 0.34;
+        if (_redoBtn != null) _redoBtn.Opacity = _doc.CanRedo ? 1.0 : 0.34;
+    }
+
     private void RefreshSubToolbarStates()
     {
         var theme = MagpieTheme.Current;
+        var tool = _activeTool;
+        var showFill = tool is AnnotationTool.Rect or AnnotationTool.Ellipse;
+        var showColor = tool is not (AnnotationTool.Blur or AnnotationTool.Glow);
+
+        if (_fillTogglePill != null)
+            _fillTogglePill.Visibility = showFill ? Visibility.Visible : Visibility.Collapsed;
+        if (_colorGroupPanel != null)
+            _colorGroupPanel.Visibility = showColor ? Visibility.Visible : Visibility.Collapsed;
+        if (_subSep1 != null)
+            _subSep1.Visibility = (showFill || showColor) ? Visibility.Visible : Visibility.Collapsed;
+
         foreach (var (w, pill) in _strokeButtons)
         {
             var active = Math.Abs(_config.StrokeWidth - w) < 0.2;
@@ -557,6 +588,7 @@ public sealed class CaptureOverlayWindow : Window
             ring.BorderBrush = active ? theme.InkPrimary : WpfBrushes.Transparent;
             ring.Background = active ? theme.SubtleSurface : WpfBrushes.Transparent;
         }
+        RefreshUndoRedoVisuals();
     }
 
     private void SelectTool(AnnotationTool tool)
@@ -731,8 +763,8 @@ public sealed class CaptureOverlayWindow : Window
         OcrRequested?.Invoke(img, autoTranslate);
     }
 
-    private void DoUndo() { if (_doc.Undo()) _canvas.InvalidateVisual(); }
-    private void DoRedo() { if (_doc.Redo()) _canvas.InvalidateVisual(); }
+    private void DoUndo() { if (_doc.Undo()) { RefreshUndoRedoVisuals(); _canvas.InvalidateVisual(); } }
+    private void DoRedo() { if (_doc.Redo()) { RefreshUndoRedoVisuals(); _canvas.InvalidateVisual(); } }
 
     private void OnPreviewKeyDown(object sender, WpfKeyEventArgs e)
     {
@@ -1058,8 +1090,35 @@ public sealed class CaptureOverlayWindow : Window
 
         if (!_hasSelection)
         {
+            Cursor = _windowMode ? WpfCursors.Hand : WpfCursors.Cross;
             UpdateHoveredWindow(pt);
             _canvas.InvalidateVisual();
+            return;
+        }
+
+        // Dynamic context cursor inside active selection
+        if (_activeTool.HasValue && _selection.Contains(pt))
+        {
+            Cursor = _activeTool.Value == AnnotationTool.Text ? WpfCursors.IBeam : WpfCursors.Cross;
+        }
+        else if (HitTestResizeHandle(pt) is { } h)
+        {
+            Cursor = h switch
+            {
+                ResizeHandle.TopLeft or ResizeHandle.BottomRight => WpfCursors.SizeNWSE,
+                ResizeHandle.TopRight or ResizeHandle.BottomLeft => WpfCursors.SizeNESW,
+                ResizeHandle.Top or ResizeHandle.Bottom => WpfCursors.SizeNS,
+                ResizeHandle.Left or ResizeHandle.Right => WpfCursors.SizeWE,
+                _ => WpfCursors.Arrow
+            };
+        }
+        else if (_doc.HitTestTopmost(pt) != null || _selection.Contains(pt))
+        {
+            Cursor = WpfCursors.SizeAll;
+        }
+        else
+        {
+            Cursor = WpfCursors.Arrow;
         }
     }
 
@@ -1092,6 +1151,7 @@ public sealed class CaptureOverlayWindow : Window
             _drawingItem = null;
             if (item.Start.DistanceTo(item.End) >= 3 || item.Points.Count >= 2)
                 _doc.AddItem(item);
+            RefreshUndoRedoVisuals();
             _canvas.InvalidateVisual();
             return;
         }
@@ -1154,6 +1214,8 @@ public sealed class CaptureOverlayWindow : Window
                 var borderColor = _owner._windowMode && !_owner._hasSelection
                     ? MediaColor.FromRgb(52, 211, 106)
                     : MediaColor.FromRgb(10, 132, 255);
+                // Dual-layer high-contrast selection outline (visible on both pure white & pure black)
+                dc.DrawRectangle(null, new MediaPen(new SolidColorBrush(MediaColor.FromArgb(140, 0, 0, 0)), 3.0), rDip);
                 dc.DrawRectangle(null, new MediaPen(new SolidColorBrush(borderColor), 1.6), rDip);
 
                 if (_owner._hasSelection)
@@ -1180,7 +1242,41 @@ public sealed class CaptureOverlayWindow : Window
             }
 
             if (!_owner._hasSelection)
+            {
+                // Subtle full-screen alignment crosshair guides
+                var dipCur = _owner.ToDip(_owner._lastMousePt);
+                var guidePen = new MediaPen(new SolidColorBrush(MediaColor.FromArgb(95, 10, 132, 255)), 0.8)
+                {
+                    DashStyle = DashStyles.Dash
+                };
+                dc.DrawLine(guidePen, new WpfPoint(0, dipCur.Y), new WpfPoint(ActualWidth, dipCur.Y));
+                dc.DrawLine(guidePen, new WpfPoint(dipCur.X, 0), new WpfPoint(dipCur.X, ActualHeight));
+
+                if (!_owner._isDraggingSelection)
+                {
+                    var hint = _owner._windowMode
+                        ? Strings.Tr("窗体模式 · 点击锁定窗口 · Tab 切换叠放窗口 · Space 返回框选 · Esc 退出", "Window Mode · Click to capture · Tab cycle · Space back · Esc cancel")
+                        : Strings.Tr("拖拽框选 · Space 切换窗体截图 · C 复制色值 · 右键 / Esc 退出", "Drag to select · Space window mode · C copy color · Right-click / Esc cancel");
+                    var ftHint = new FormattedText(
+                        hint,
+                        System.Globalization.CultureInfo.CurrentUICulture,
+                        System.Windows.FlowDirection.LeftToRight,
+                        new Typeface(MagpieTheme.UiFont, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal),
+                        11.5,
+                        WpfBrushes.White,
+                        1.0);
+                    var pillW = ftHint.Width + 24;
+                    var pillH = ftHint.Height + 12;
+                    var pillRect = new WpfRect((ActualWidth - pillW) * 0.5, 18, pillW, pillH);
+                    dc.DrawRoundedRectangle(
+                        new SolidColorBrush(MediaColor.FromArgb(215, 20, 20, 25)),
+                        new MediaPen(new SolidColorBrush(MediaColor.FromArgb(75, 255, 255, 255)), 0.8),
+                        pillRect, 8, 8);
+                    dc.DrawText(ftHint, new WpfPoint(pillRect.X + 12, pillRect.Y + 6));
+                }
+
                 DrawMagnifier(dc, _owner._lastMousePt);
+            }
         }
 
         private static void DrawBadge(DrawingContext dc, string text, WpfPoint origin)

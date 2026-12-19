@@ -29,7 +29,7 @@ public static class StartupAndUpdateService
             {
                 var exe = Process.GetCurrentProcess().MainModule?.FileName;
                 if (!string.IsNullOrEmpty(exe))
-                    key.SetValue(AppValueName, $"\"{exe}\"");
+                    key.SetValue(AppValueName, $"\"{exe}\" --minimized");
             }
             else
             {

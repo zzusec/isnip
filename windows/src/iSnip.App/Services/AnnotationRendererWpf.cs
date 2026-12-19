@@ -14,6 +14,10 @@ namespace iSnip.App.Services;
 
 public static class AnnotationRendererWpf
 {
+    private static readonly Dictionary<Guid, (PixelRect Rect, int Radius, int BaseHash, BitmapSource Bitmap)> BlurCache = [];
+
+    public static void ClearBlurCache() => BlurCache.Clear();
+
     public static MediaColor ToMediaColor(RgbaColor c, byte? alphaOverride = null)
         => MediaColor.FromArgb(alphaOverride ?? c.A, c.R, c.G, c.B);
 
@@ -126,12 +130,23 @@ public static class AnnotationRendererWpf
                         (int)Math.Round(b.Y),
                         (int)Math.Round(b.Width),
                         (int)Math.Round(b.Height));
-                    var cropped = basePixels.Crop(pxRect);
-                    if (cropped != null)
+                    if (!pxRect.IsEmpty)
                     {
-                        var blurred = BoxBlurEngine.Blur(cropped, item.BlurRadius);
-                        var bmp = ScreenCaptureService.ToBitmapSource(blurred);
-                        dc.DrawImage(bmp, new WpfRect(pxRect.X, pxRect.Y, pxRect.Width, pxRect.Height));
+                        var baseHash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(basePixels);
+                        if (!BlurCache.TryGetValue(item.Id, out var cached)
+                            || cached.Rect != pxRect
+                            || cached.Radius != item.BlurRadius
+                            || cached.BaseHash != baseHash)
+                        {
+                            var cropped = basePixels.Crop(pxRect);
+                            if (cropped == null) break;
+                            var blurred = BoxBlurEngine.Blur(cropped, item.BlurRadius);
+                            var bmp = ScreenCaptureService.ToBitmapSource(blurred);
+                            if (BlurCache.Count > 24) BlurCache.Clear();
+                            cached = (pxRect, item.BlurRadius, baseHash, bmp);
+                            BlurCache[item.Id] = cached;
+                        }
+                        dc.DrawImage(cached.Bitmap, new WpfRect(pxRect.X, pxRect.Y, pxRect.Width, pxRect.Height));
                     }
                 }
                 break;

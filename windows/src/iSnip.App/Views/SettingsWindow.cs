@@ -26,25 +26,35 @@ public sealed class SettingsWindow : Window
 {
     private readonly AppConfig _config;
     private readonly Action _onConfigSaved;
+    private readonly Action<string>? _onQuickAction;
     private int _activeTabIndex;
     private string _searchQuery = "";
     private ContentControl _contentHost = new();
+    private Border? _outerBorder;
     private readonly List<(Border Pill, TextBlock Label, string Title, Func<UIElement> Builder)> _tabs = [];
 
-    public SettingsWindow(AppConfig config, Action onConfigSaved)
+    public SettingsWindow(AppConfig config, Action onConfigSaved, Action<string>? onQuickAction = null)
     {
         _config = config;
         _onConfigSaved = onConfigSaved;
+        _onQuickAction = onQuickAction;
 
         WindowStyle = WindowStyle.None;
         AllowsTransparency = false;
         ResizeMode = ResizeMode.CanResize;
-        Width = 880;
-        Height = 640;
+        ShowInTaskbar = true;
+        Width = 900;
+        Height = 650;
         MinWidth = 820;
         MinHeight = 520;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         MagpieUiKit.ApplyCrispRenderingAndChrome(this, resizable: true);
+
+        StateChanged += (_, _) =>
+        {
+            if (_outerBorder != null)
+                _outerBorder.Padding = WindowState == WindowState.Maximized ? new Thickness(7) : new Thickness(0);
+        };
 
         Loaded += (_, _) => ApplyWindowChromeStyle();
         PreviewKeyDown += (_, e) =>
@@ -137,6 +147,13 @@ public sealed class SettingsWindow : Window
         minBtn.Margin = new Thickness(0, 0, 2, 0);
         rightControls.Children.Add(minBtn);
 
+        var maxBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Maximize, Strings.Tr("最大化 / 还原", "Maximize / Restore"), () =>
+            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized,
+            iconColor: theme.InkSecondary, size: 28, iconSize: 11);
+        maxBtn.Margin = new Thickness(0, 0, 2, 0);
+        rightControls.Children.Add(maxBtn);
+
+        var closeGlyph = (Path)MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8);
         var closeBtn = new Border
         {
             Width = 28,
@@ -144,17 +161,17 @@ public sealed class SettingsWindow : Window
             CornerRadius = new CornerRadius(7),
             Background = WpfBrushes.Transparent,
             Cursor = WpfCursors.Hand,
-            Child = MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8)
+            Child = closeGlyph
         };
         closeBtn.MouseEnter += (_, _) =>
         {
             closeBtn.Background = theme.Danger;
-            closeBtn.Child = MagpieIcons.CreateIcon(MagpieIcons.Close, WpfBrushes.White, size: 12, strokeThickness: 1.8);
+            closeGlyph.Stroke = WpfBrushes.White;
         };
         closeBtn.MouseLeave += (_, _) =>
         {
             closeBtn.Background = WpfBrushes.Transparent;
-            closeBtn.Child = MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8);
+            closeGlyph.Stroke = theme.InkSecondary;
         };
         MagpieUiKit.MakeClickable(closeBtn, () => Close());
         System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(rightControls, true);
@@ -213,6 +230,7 @@ public sealed class SettingsWindow : Window
         // Row 2: Horizontal Category Pill Tabs + Live Search Input
         (string Title, Func<UIElement> Builder)[] tabDefs =
         [
+            (Strings.Tr("主页", "Home"), BuildHomeTab),
             (Strings.Tr("通用", "General"), BuildGeneralTab),
             (Strings.Tr("截图与录屏", "Capture"), BuildCaptureAndRecordingTab),
             (Strings.Tr("工具栏", "Toolbar"), BuildToolbarTab),
@@ -328,13 +346,15 @@ public sealed class SettingsWindow : Window
         rootDock.Children.Add(row2Dock);
         rootDock.Children.Add(scroller);
 
-        Content = new Border
+        _outerBorder = new Border
         {
             Background = theme.CanvasBg,
             BorderBrush = theme.CardBorder,
             BorderThickness = new Thickness(1),
+            Padding = WindowState == WindowState.Maximized ? new Thickness(7) : new Thickness(0),
             Child = rootDock
         };
+        Content = _outerBorder;
 
         SelectTab(Math.Clamp(_activeTabIndex, 0, _tabs.Count - 1));
     }
@@ -374,15 +394,15 @@ public sealed class SettingsWindow : Window
         var theme = MagpieTheme.Current;
         (string Keywords, string Title, string Subtitle, int TabIdx)[] index =
         [
-            ("外观 主题 浅色 深色 theme dark light", Strings.Tr("外观主题", "Appearance"), Strings.Tr("跟随系统 / 浅色 / 深色", "Auto / Light / Dark"), 0),
-            ("语言 中文 英文 language english", Strings.Tr("界面语言", "Language"), Strings.Tr("简体中文 / English 实时切换", "Switch UI language"), 0),
-            ("开机 自启 启动 startup login", Strings.Tr("开机自动启动", "Launch at Login"), Strings.Tr("登录 Windows 11 静默驻留托盘", "Start silently in tray"), 0),
-            ("保存 目录 路径 压缩 png pngquant oxipng", Strings.Tr("输出目录与智能无损压缩", "Output & Smart PNG Compression"), Strings.Tr("默认 Downloads 静默直存与双引擎压缩", "Silent save & pngquant/oxipng"), 1),
-            ("录屏 录像 mp4 gif fps 系统音 麦克风 倒计时 record audio", Strings.Tr("屏幕录像与音频混音", "Screen Recording & Audio"), Strings.Tr("MP4/GIF、30/60 FPS、WASAPI 系统音与麦克风", "MP4/GIF, WASAPI loopback & mic"), 1),
-            ("工具栏 槽位 隐藏 显示 预览 toolbar", Strings.Tr("悬浮工具栏定制与预览", "Floating Toolbar Customization"), Strings.Tr("自由开关 18 个工具栏按钮并实时预览", "Toggle toolbar buttons with live preview"), 2),
-            ("快捷键 热键 alt ctrl f3 hotkey shortcut", Strings.Tr("全局快捷键设置", "Global Shortcuts"), Strings.Tr("自定义截图、长截图、录屏、OCR 与贴图热键", "Customize all global hotkeys"), 3),
-            ("标注 线宽 圆角 字号 模糊 颜色 annotation stroke blur color", Strings.Tr("默认标注样式与常用色板", "Annotation Defaults & Swatches"), Strings.Tr("线宽、圆角、字号、模糊半径与 5 色板", "Stroke, corner radius, font & swatches"), 4),
-            ("ocr 识字 翻译 划词 二维码 translate", Strings.Tr("离线 OCR 与翻译引擎", "Offline OCR & Translation"), Strings.Tr("Windows.Media.Ocr 多语种与零 Key 翻译", "On-device OCR & free translation"), 5)
+            ("外观 主题 浅色 深色 theme dark light", Strings.Tr("外观主题", "Appearance"), Strings.Tr("跟随系统 / 浅色 / 深色", "Auto / Light / Dark"), 1),
+            ("语言 中文 英文 language english", Strings.Tr("界面语言", "Language"), Strings.Tr("简体中文 / English 实时切换", "Switch UI language"), 1),
+            ("开机 自启 启动 startup login", Strings.Tr("开机自动启动", "Launch at Login"), Strings.Tr("登录 Windows 11 静默驻留托盘", "Start silently in tray"), 1),
+            ("保存 目录 路径 压缩 png pngquant oxipng", Strings.Tr("输出目录与智能无损压缩", "Output & Smart PNG Compression"), Strings.Tr("默认 Downloads 静默直存与双引擎压缩", "Silent save & pngquant/oxipng"), 2),
+            ("录屏 录像 mp4 gif fps 系统音 麦克风 倒计时 record audio", Strings.Tr("屏幕录像与音频混音", "Screen Recording & Audio"), Strings.Tr("MP4/GIF、30/60 FPS、WASAPI 系统音与麦克风", "MP4/GIF, WASAPI loopback & mic"), 2),
+            ("工具栏 槽位 隐藏 显示 预览 toolbar", Strings.Tr("悬浮工具栏定制与预览", "Floating Toolbar Customization"), Strings.Tr("自由开关 18 个工具栏按钮并实时预览", "Toggle toolbar buttons with live preview"), 3),
+            ("快捷键 热键 alt ctrl f3 hotkey shortcut", Strings.Tr("全局快捷键设置", "Global Shortcuts"), Strings.Tr("自定义截图、长截图、录屏、OCR 与贴图热键", "Customize all global hotkeys"), 4),
+            ("标注 线宽 圆角 字号 模糊 颜色 annotation stroke blur color", Strings.Tr("默认标注样式与常用色板", "Annotation Defaults & Swatches"), Strings.Tr("线宽、圆角、字号、模糊半径与 5 色板", "Stroke, corner radius, font & swatches"), 5),
+            ("ocr 识字 翻译 划词 二维码 translate", Strings.Tr("离线 OCR 与翻译引擎", "Offline OCR & Translation"), Strings.Tr("Windows.Media.Ocr 多语种与零 Key 翻译", "On-device OCR & free translation"), 6)
         ];
 
         var matches = index.Where(x =>
@@ -420,6 +440,192 @@ public sealed class SettingsWindow : Window
             rows.Add(MagpieUiKit.CreateSettingRow(theme, m.Title, goBtn, m.Subtitle));
         }
         return MagpieUiKit.CreateCard(theme, 12, rows.ToArray());
+    }
+
+    private UIElement BuildHomeTab()
+    {
+        var theme = MagpieTheme.Current;
+        var hk = _config.Hotkeys;
+
+        void TriggerAction(string actionKey)
+        {
+            Hide();
+            _ = Task.Delay(160).ContinueWith(_ => Dispatcher.BeginInvoke(() => _onQuickAction?.Invoke(actionKey)));
+        }
+
+        // 3x2 Quick Action Launchpad
+        var grid = new System.Windows.Controls.Primitives.UniformGrid
+        {
+            Columns = 3,
+            Margin = new Thickness(12, 12, 12, 12)
+        };
+
+        (string Key, string Title, string Desc, string Icon, string Shortcut, System.Windows.Media.Brush? Accent)[] actions =
+        [
+            ("screenshot", Strings.Tr("区域截图", "Area Capture"), Strings.Tr("零抖动抓屏 · 10种标注", "Instant freeze & annotate"), MagpieIcons.Capture, hk.Screenshot.FormatDisplay(), theme.Accent),
+            ("window", Strings.Tr("独立窗体截图", "Window Capture"), Strings.Tr("无遮挡截窗 · 保留圆角", "Occlusion-free window snap"), MagpieIcons.WindowSnap, hk.WindowCapture.FormatDisplay(), null),
+            ("longshot", Strings.Tr("页面长截图", "Longshot"), Strings.Tr("自动平滑滚屏拼接", "Auto-scroll stitch"), MagpieIcons.Longshot, hk.LongshotCapture.FormatDisplay(), null),
+            ("record", Strings.Tr("屏幕录像", "Screen Record"), Strings.Tr("MP4 / GIF · 音频混音", "Hardware MP4 & GIF"), MagpieIcons.Record, hk.RecordCapture.FormatDisplay(), theme.Danger),
+            ("ocr", Strings.Tr("离线 OCR 识字", "Offline OCR"), Strings.Tr("端侧识别 · 二维码 · 翻译", "On-device OCR & translate"), MagpieIcons.Ocr, hk.OcrCapture.FormatDisplay(), null),
+            ("pin", Strings.Tr("剪贴板贴图", "Pin Clipboard"), Strings.Tr("置顶悬浮 · 滚轮缩放", "Always-on-top reference"), MagpieIcons.Pin, hk.PinClipboard.FormatDisplay(), null)
+        ];
+
+        foreach (var act in actions)
+        {
+            var a = act;
+            var iconBg = new Border
+            {
+                Width = 34,
+                Height = 34,
+                CornerRadius = new CornerRadius(9),
+                Background = theme.SubtleSurface,
+                BorderBrush = theme.CardBorder,
+                BorderThickness = new Thickness(1),
+                Child = MagpieIcons.CreateIcon(a.Icon, a.Accent ?? theme.InkPrimary, size: 16, strokeThickness: 1.75)
+            };
+
+            var topRow = new DockPanel();
+            var badge = new Border
+            {
+                Background = theme.SubtleSurface,
+                BorderBrush = theme.CardBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(6, 2, 6, 2),
+                VerticalAlignment = VerticalAlignment.Top,
+                Child = new TextBlock
+                {
+                    Text = a.Shortcut,
+                    Foreground = theme.InkSecondary,
+                    FontFamily = MagpieTheme.MonoFont,
+                    FontSize = 10.5
+                }
+            };
+            DockPanel.SetDock(badge, Dock.Right);
+            topRow.Children.Add(badge);
+            topRow.Children.Add(iconBg);
+            iconBg.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+
+            var cardInner = new StackPanel();
+            cardInner.Children.Add(topRow);
+            cardInner.Children.Add(new TextBlock
+            {
+                Text = a.Title,
+                Foreground = theme.InkPrimary,
+                FontFamily = MagpieTheme.UiFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 12, 0, 2)
+            });
+            cardInner.Children.Add(new TextBlock
+            {
+                Text = a.Desc,
+                Foreground = theme.InkSecondary,
+                FontFamily = MagpieTheme.UiFont,
+                FontSize = 11.5
+            });
+
+            var tile = new Border
+            {
+                Background = theme.CardBg,
+                BorderBrush = theme.CardBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(14, 13, 14, 13),
+                Margin = new Thickness(5),
+                Cursor = WpfCursors.Hand,
+                Child = cardInner
+            };
+            tile.MouseEnter += (_, _) =>
+            {
+                tile.Background = theme.HoverSurface;
+                tile.BorderBrush = theme.FocusBorder;
+            };
+            tile.MouseLeave += (_, _) =>
+            {
+                tile.Background = theme.CardBg;
+                tile.BorderBrush = theme.CardBorder;
+            };
+            MagpieUiKit.MakeClickable(tile, () => TriggerAction(a.Key));
+            grid.Children.Add(tile);
+        }
+
+        // Recent captures list
+        var saveDir = _config.ResolveSaveDirectory();
+        var recentRows = new List<UIElement>();
+        var openFolderBtn = MagpieUiKit.CreateOutlineButton(theme, Strings.Tr("打开保存目录", "Open Folder"), () => StartupAndUpdateService.OpenUrl(saveDir), iconPath: MagpieIcons.Folder, height: 24);
+        var recentHeaderDock = new DockPanel();
+        DockPanel.SetDock(openFolderBtn, Dock.Right);
+        recentHeaderDock.Children.Add(openFolderBtn);
+        recentHeaderDock.Children.Add(new TextBlock
+        {
+            Text = Strings.Tr("最近保存的截图与录屏", "Recent Captures & Recordings"),
+            Foreground = theme.InkSecondary,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        recentRows.Add(new Border { Background = theme.SubtleSurface, Padding = new Thickness(20, 7, 16, 7), Child = recentHeaderDock });
+
+        List<System.IO.FileInfo> files = [];
+        try
+        {
+            if (System.IO.Directory.Exists(saveDir))
+            {
+                files = new System.IO.DirectoryInfo(saveDir)
+                    .EnumerateFiles("iSnip*")
+                    .Where(f => f.Extension.ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".mp4" or ".gif")
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .Take(5)
+                    .ToList();
+            }
+        }
+        catch { }
+
+        if (files.Count == 0)
+        {
+            recentRows.Add(new Border
+            {
+                Padding = new Thickness(20, 24, 20, 24),
+                Child = new TextBlock
+                {
+                    Text = Strings.Tr($"暂无保存记录 · 按 {hk.Screenshot.FormatDisplay()} 截屏后按 Ctrl+S 静默保存至此目录", $"No saved captures yet · Press {hk.Screenshot.FormatDisplay()} then Ctrl+S"),
+                    Foreground = theme.InkTertiary,
+                    FontFamily = MagpieTheme.UiFont,
+                    FontSize = 12,
+                    HorizontalAlignment = System.Windows.HorizontalAlignment.Center
+                }
+            });
+        }
+        else
+        {
+            foreach (var f in files)
+            {
+                var path = f.FullName;
+                var openBtn = MagpieUiKit.CreateOutlineButton(theme, Strings.Tr("查看", "Open"), () => StartupAndUpdateService.OpenUrl(path), height: 25);
+                var meta = $"{PngSmartCompressor.FormatByteCount(f.Length)} · {f.LastWriteTime:MM-dd HH:mm}";
+                recentRows.Add(MagpieUiKit.CreateSettingRow(theme, f.Name, openBtn, meta));
+            }
+        }
+
+        // Engine status summary bar
+        var hasPq = PngSmartCompressor.ResolveHelperBinary("pngquant") != null;
+        var hasOx = PngSmartCompressor.ResolveHelperBinary("oxipng") != null;
+        var ocrLangs = WindowsOcrService.GetAvailableLanguageTags();
+        var statusRow = new StackPanel { Orientation = WpfOrientation.Horizontal, Margin = new Thickness(18, 10, 18, 10) };
+        statusRow.Children.Add(MakeStatusPill(theme, "pngquant", hasPq));
+        var oxP = MakeStatusPill(theme, "oxipng", hasOx); oxP.Margin = new Thickness(8, 0, 0, 0); statusRow.Children.Add(oxP);
+        var ocrP = MakeStatusPill(theme, ocrLangs.Count > 0 ? $"OCR: {ocrLangs[0]}" : "OCR", ocrLangs.Count > 0); ocrP.Margin = new Thickness(8, 0, 0, 0); statusRow.Children.Add(ocrP);
+
+        var sp = new StackPanel();
+        sp.Children.Add(MagpieUiKit.CreateCard(theme, 12,
+            MagpieUiKit.CreateSectionGroupRow(theme, Strings.Tr("快捷操作", "Quick Actions"), Strings.Tr("点击立即启动 · 窗口自动隐藏", "Click to launch immediately")),
+            grid,
+            statusRow
+        ));
+        sp.Children.Add(MagpieUiKit.CreateCard(theme, 12, recentRows.ToArray()));
+        return sp;
     }
 
     private UIElement BuildGeneralTab()

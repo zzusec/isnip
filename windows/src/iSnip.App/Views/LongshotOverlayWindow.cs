@@ -19,6 +19,7 @@ public sealed class LongshotOverlayWindow : Window
 {
     private readonly AppConfig _config;
     private readonly PixelRect _region;
+    private readonly RegionFrameIndicatorWindow _regionFrame;
     private readonly LongshotStitcher _stitcher = new();
     private readonly DispatcherTimer _timer;
     private readonly TextBlock _statusText;
@@ -34,6 +35,7 @@ public sealed class LongshotOverlayWindow : Window
     {
         _config = config;
         _region = screenRegion;
+        _regionFrame = new RegionFrameIndicatorWindow(screenRegion, isRecording: false);
         _speed = config.LongshotSpeed;
 
         var theme = MagpieTheme.Current;
@@ -111,6 +113,7 @@ public sealed class LongshotOverlayWindow : Window
 
         Loaded += (_, _) =>
         {
+            _regionFrame.Show();
             var hwnd = new WindowInteropHelper(this).Handle;
             NativeMethods.SetWindowDisplayAffinity(hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
 
@@ -134,7 +137,11 @@ public sealed class LongshotOverlayWindow : Window
             }
         };
 
-        Closed += (_, _) => _timer.Stop();
+        Closed += (_, _) =>
+        {
+            try { _regionFrame.Close(); } catch { }
+            _timer.Stop();
+        };
     }
 
     private static TimeSpan IntervalForSpeed(LongshotSpeed s) => s switch

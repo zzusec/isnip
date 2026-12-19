@@ -22,6 +22,7 @@ public partial class App : WpfApplication
     private AppConfig _config = new();
     private GlobalHotkeyService? _hotkeys;
     private NotifyIcon? _trayIcon;
+    private TrayMenuWindow? _trayMenu;
     private CaptureOverlayWindow? _activeCapture;
     private RecordingOverlayWindow? _activeRecorder;
     private SettingsWindow? _settingsWindow;
@@ -100,6 +101,11 @@ public partial class App : WpfApplication
 
         InitTrayIcon();
 
+        if (!e.Args.Contains("--minimized", StringComparer.OrdinalIgnoreCase))
+        {
+            OpenSettings();
+        }
+
         if (_config.AutoCheckUpdates)
         {
             _ = Task.Run(async () =>
@@ -134,100 +140,59 @@ public partial class App : WpfApplication
         {
             Icon = trayIco,
             Text = $"iSnip v{AppConfig.CurrentVersion}",
-            Visible = true,
-            ContextMenuStrip = BuildTrayMenu()
+            Visible = true
         };
-        _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(() => StartCapture(CaptureStartMode.Normal));
+        _trayIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+                Dispatcher.BeginInvoke(OpenSettings);
+            else if (e.Button == MouseButtons.Right)
+                Dispatcher.BeginInvoke(ShowTrayMenu);
+            else if (e.Button == MouseButtons.Middle)
+                Dispatcher.BeginInvoke(() => StartCapture(CaptureStartMode.Normal));
+        };
     }
 
-    private ContextMenuStrip BuildTrayMenu()
+    private List<TrayMenuWindow.MenuActionItem?> BuildTrayMenuItems()
     {
-        var dark = MagpieTheme.Current.IsDark;
-        var menu = new ContextMenuStrip
-        {
-            ShowImageMargin = false,
-            Font = new Font("Microsoft YaHei UI", 9.5f),
-            BackColor = dark ? Color.FromArgb(28, 28, 32) : Color.FromArgb(252, 252, 253),
-            ForeColor = dark ? Color.FromArgb(244, 244, 246) : Color.FromArgb(24, 24, 27),
-            Renderer = new MagpieTrayMenuRenderer(dark),
-            Padding = new Padding(4, 5, 4, 5)
-        };
-
-        ToolStripMenuItem Item(string title, Action onClick, string? shortcut = null)
-        {
-            var mi = new ToolStripMenuItem(title)
-            {
-                ShortcutKeyDisplayString = shortcut ?? "",
-                ForeColor = menu.ForeColor,
-                Padding = new Padding(6, 4, 6, 4)
-            };
-            mi.Click += (_, _) => Dispatcher.Invoke(onClick);
-            return mi;
-        }
-
         var hk = _config.Hotkeys;
-        void DeferredCapture(CaptureStartMode mode)
+        void Deferred(Action act)
         {
-            _trayIcon?.ContextMenuStrip?.Close();
-            _ = Task.Delay(150).ContinueWith(_ => Dispatcher.Invoke(() => StartCapture(mode)));
+            _ = Task.Delay(120).ContinueWith(_ => Dispatcher.Invoke(act));
         }
 
-        menu.Items.Add(Item(Strings.Tr("截图", "Screenshot"), () => DeferredCapture(CaptureStartMode.Normal), hk.Screenshot.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("独立窗体截图", "Window Capture"), () => DeferredCapture(CaptureStartMode.Window), hk.WindowCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("页面长截图", "Longshot"), () => { _trayIcon?.ContextMenuStrip?.Close(); _ = Task.Delay(150).ContinueWith(_ => Dispatcher.Invoke(StartLongshotFlow)); }, hk.LongshotCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("屏幕录像", "Screen Recording"), () => { _trayIcon?.ContextMenuStrip?.Close(); _ = Task.Delay(150).ContinueWith(_ => Dispatcher.Invoke(StartRecordingFlow)); }, hk.RecordCapture.FormatDisplay()));
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Item(Strings.Tr("框选 OCR 识字", "OCR Capture"), () => DeferredCapture(CaptureStartMode.OcrDirect), hk.OcrCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("截图翻译", "Screenshot Translate"), () => DeferredCapture(CaptureStartMode.TranslateDirect), hk.TranslateCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("划词翻译", "Selection Translate"), TriggerSelectionTranslate, hk.TranslateSelection.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("图片识字…", "OCR Image File..."), OpenImageFileForOcr));
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Item(Strings.Tr("剪贴板置顶贴图", "Pin from Clipboard"), PinFromClipboard, hk.PinClipboard.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("打开保存目录", "Open Save Folder"), () => StartupAndUpdateService.OpenUrl(_config.ResolveSaveDirectory())));
-        menu.Items.Add(Item(Strings.Tr("设置…", "Settings..."), OpenSettings));
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Item(Strings.Tr("退出 iSnip", "Quit iSnip"), QuitApp));
-        return menu;
+        return
+        [
+            new(Strings.Tr("打开主界面", "Open iSnip"), MagpieIcons.Settings, null, OpenSettings),
+            null,
+            new(Strings.Tr("区域截图", "Screenshot"), MagpieIcons.Capture, hk.Screenshot.FormatDisplay(), () => Deferred(() => StartCapture(CaptureStartMode.Normal))),
+            new(Strings.Tr("独立窗体截图", "Window Capture"), MagpieIcons.WindowSnap, hk.WindowCapture.FormatDisplay(), () => Deferred(() => StartCapture(CaptureStartMode.Window))),
+            new(Strings.Tr("页面长截图", "Longshot"), MagpieIcons.Longshot, hk.LongshotCapture.FormatDisplay(), () => Deferred(StartLongshotFlow)),
+            new(Strings.Tr("屏幕录像", "Screen Recording"), MagpieIcons.Record, hk.RecordCapture.FormatDisplay(), () => Deferred(StartRecordingFlow)),
+            null,
+            new(Strings.Tr("框选 OCR 识字", "OCR Capture"), MagpieIcons.Ocr, hk.OcrCapture.FormatDisplay(), () => Deferred(() => StartCapture(CaptureStartMode.OcrDirect))),
+            new(Strings.Tr("截图翻译", "Screenshot Translate"), MagpieIcons.Translate, hk.TranslateCapture.FormatDisplay(), () => Deferred(() => StartCapture(CaptureStartMode.TranslateDirect))),
+            new(Strings.Tr("划词翻译", "Selection Translate"), MagpieIcons.Translate, hk.TranslateSelection.FormatDisplay(), TriggerSelectionTranslate),
+            new(Strings.Tr("图片识字…", "OCR Image File..."), MagpieIcons.ImageFile, null, OpenImageFileForOcr),
+            null,
+            new(Strings.Tr("剪贴板置顶贴图", "Pin from Clipboard"), MagpieIcons.Pin, hk.PinClipboard.FormatDisplay(), PinFromClipboard),
+            new(Strings.Tr("打开保存目录", "Open Save Folder"), MagpieIcons.Folder, null, () => StartupAndUpdateService.OpenUrl(_config.ResolveSaveDirectory())),
+            null,
+            new(Strings.Tr("退出 iSnip", "Quit iSnip"), MagpieIcons.Power, null, QuitApp, IsDanger: true)
+        ];
     }
 
-    private sealed class MagpieTrayMenuRenderer : ToolStripProfessionalRenderer
+    private void ShowTrayMenu()
     {
-        private readonly bool _dark;
-        public MagpieTrayMenuRenderer(bool dark) : base(new MagpieColorTable(dark)) => _dark = dark;
-
-        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-        {
-            if (e.Item.Selected)
-            {
-                var r = new Rectangle(4, 1, e.Item.Width - 8, e.Item.Height - 2);
-                using var b = new SolidBrush(_dark ? Color.FromArgb(46, 46, 56) : Color.FromArgb(234, 234, 240));
-                e.Graphics.FillRectangle(b, r);
-            }
-        }
-
-        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-        {
-            var y = e.Item.Height / 2;
-            using var p = new Pen(_dark ? Color.FromArgb(44, 44, 52) : Color.FromArgb(234, 234, 238));
-            e.Graphics.DrawLine(p, 10, y, e.Item.Width - 10, y);
-        }
-    }
-
-    private sealed class MagpieColorTable : ProfessionalColorTable
-    {
-        private readonly bool _dark;
-        public MagpieColorTable(bool dark) => _dark = dark;
-        public override Color ToolStripDropDownBackground => _dark ? Color.FromArgb(28, 28, 32) : Color.FromArgb(252, 252, 253);
-        public override Color MenuBorder => _dark ? Color.FromArgb(52, 52, 62) : Color.FromArgb(224, 224, 232);
-        public override Color ImageMarginGradientBegin => ToolStripDropDownBackground;
-        public override Color ImageMarginGradientMiddle => ToolStripDropDownBackground;
-        public override Color ImageMarginGradientEnd => ToolStripDropDownBackground;
+        try { _trayMenu?.Close(); } catch { }
+        _trayMenu = new TrayMenuWindow(_config, BuildTrayMenuItems());
+        _trayMenu.Closed += (_, _) => _trayMenu = null;
+        _trayMenu.Show();
     }
 
     private void RebuildTrayMenu()
     {
-        if (_trayIcon != null)
-            _trayIcon.ContextMenuStrip = BuildTrayMenu();
+        // TrayMenuWindow builds fresh with current theme/language on each open
     }
 
     private void OnHotkeyPressed(HotkeyAction action)
@@ -405,16 +370,33 @@ public partial class App : WpfApplication
     {
         if (_settingsWindow != null)
         {
+            if (!_settingsWindow.IsVisible) _settingsWindow.Show();
+            if (_settingsWindow.WindowState == WindowState.Minimized)
+                _settingsWindow.WindowState = WindowState.Normal;
             _settingsWindow.Activate();
+            _settingsWindow.Topmost = true;
+            _settingsWindow.Topmost = false;
             return;
         }
         _settingsWindow = new SettingsWindow(_config, () =>
         {
             _hotkeys?.ApplyConfig(_config.Hotkeys);
             RebuildTrayMenu();
+        }, actionKey =>
+        {
+            switch (actionKey)
+            {
+                case "screenshot": StartCapture(CaptureStartMode.Normal); break;
+                case "window": StartCapture(CaptureStartMode.Window); break;
+                case "longshot": StartLongshotFlow(); break;
+                case "record": StartRecordingFlow(); break;
+                case "ocr": StartCapture(CaptureStartMode.OcrDirect); break;
+                case "pin": PinFromClipboard(); break;
+            }
         });
         _settingsWindow.Closed += (_, _) => _settingsWindow = null;
         _settingsWindow.Show();
+        _settingsWindow.Activate();
     }
 
     private void QuitApp()
@@ -555,53 +537,43 @@ public partial class App : WpfApplication
                 enc.Save(fs);
             }
 
-            // 1. Dark Settings - General (top horizontal pill tabs + search)
+            // 1. Dark Home Launchpad (Main Window)
             MagpieTheme.Mode = AppThemeMode.Dark;
-            var darkSet = new SettingsWindow(cfg, () => { });
-            darkSet.Show();
+            var darkHome = new SettingsWindow(cfg, () => { });
+            darkHome.Show();
             await Task.Delay(250);
-            SaveElementPng((UIElement)darkSet.Content, 880, 640, Path.Combine(outDir, "settings-dark-general.png"));
+            SaveElementPng((UIElement)darkHome.Content, 900, 650, Path.Combine(outDir, "home-dark.png"));
+            darkHome.Close();
 
-            // 2. Dark Settings - Toolbar Live Preview
-            darkSet.SelectTab(2);
-            await Task.Delay(150);
-            SaveElementPng((UIElement)darkSet.Content, 880, 640, Path.Combine(outDir, "settings-dark-toolbar.png"));
-            darkSet.Close();
-
-            // 3. Light Settings - Capture & Recording
+            // 2. Light Home Launchpad (Main Window)
             cfg.ThemeMode = AppThemeMode.Light;
             MagpieTheme.Mode = AppThemeMode.Light;
-            var lightSet = new SettingsWindow(cfg, () => { });
-            lightSet.SelectTab(1);
-            lightSet.Show();
+            var lightHome = new SettingsWindow(cfg, () => { });
+            lightHome.Show();
             await Task.Delay(250);
-            SaveElementPng((UIElement)lightSet.Content, 880, 640, Path.Combine(outDir, "settings-light-capture.png"));
-            lightSet.Close();
+            SaveElementPng((UIElement)lightHome.Content, 900, 650, Path.Combine(outDir, "home-light.png"));
+            lightHome.Close();
 
-            // 4. Live Capture Overlay with 3-Zone floating toolbar + secondary style popover
+            // 3. Modern WPF Rounded Tray Menu (Dark)
             cfg.ThemeMode = AppThemeMode.Dark;
             MagpieTheme.Mode = AppThemeMode.Dark;
-            var demoW = 1040;
-            var demoH = 620;
-            var bg = new byte[demoW * demoH * 4];
-            for (var y = 0; y < demoH; y++)
-                for (var x = 0; x < demoW; x++)
-                {
-                    var i = (y * demoW + x) * 4;
-                    bg[i] = (byte)(36 + (x * 28) / demoW);
-                    bg[i + 1] = (byte)(40 + (y * 34) / demoH);
-                    bg[i + 2] = (byte)(52 + ((x + y) * 20) / (demoW + demoH));
-                    bg[i + 3] = 255;
-                }
-            var demoBuf = new PixelBufferRgba(demoW, demoH, bg);
-            var demoSnap = new ScreenSnapshot(0, 0, demoW, demoH, demoBuf, ScreenCaptureService.ToBitmapSource(demoBuf));
-            var capWin = new CaptureOverlayWindow(cfg, demoSnap, [], CaptureStartMode.Normal);
-            capWin.Show();
-            await Task.Delay(250);
-            capWin.SetDemoSelectionForSnapshot(new ASRect(140, 90, 740, 340), AnnotationTool.Rect);
-            await Task.Delay(150);
-            SaveElementPng((UIElement)capWin.Content, demoW, demoH, Path.Combine(outDir, "capture-toolbar-dark.png"));
-            capWin.Close();
+            var trayPreview = new TrayMenuWindow(cfg, [
+                new(Strings.Tr("打开主界面", "Open iSnip"), MagpieIcons.Settings, null, () => { }),
+                null,
+                new(Strings.Tr("区域截图", "Screenshot"), MagpieIcons.Capture, "Alt+A", () => { }),
+                new(Strings.Tr("独立窗体截图", "Window Capture"), MagpieIcons.WindowSnap, "Alt+S", () => { }),
+                new(Strings.Tr("页面长截图", "Longshot"), MagpieIcons.Longshot, "Alt+D", () => { }),
+                new(Strings.Tr("屏幕录像", "Screen Recording"), MagpieIcons.Record, "Alt+V", () => { }),
+                null,
+                new(Strings.Tr("框选 OCR 识字", "OCR Capture"), MagpieIcons.Ocr, "Alt+F", () => { }),
+                new(Strings.Tr("剪贴板置顶贴图", "Pin Clipboard"), MagpieIcons.Pin, "F3", () => { }),
+                null,
+                new(Strings.Tr("退出 iSnip", "Quit iSnip"), MagpieIcons.Power, null, () => { }, IsDanger: true)
+            ]);
+            trayPreview.Show();
+            await Task.Delay(200);
+            SaveElementPng((UIElement)trayPreview.Content, 290, 440, Path.Combine(outDir, "tray-menu-dark.png"));
+            trayPreview.Close();
 
             return 0;
         }
@@ -630,6 +602,7 @@ public partial class App : WpfApplication
             {
                 var closed = false;
                 win.Closed += (_, _) => closed = true;
+                win.Topmost = true;
                 win.Show();
                 win.Activate();
                 await Task.Delay(350);

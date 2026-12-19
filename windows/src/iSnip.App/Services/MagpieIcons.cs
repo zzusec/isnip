@@ -35,6 +35,12 @@ public static class MagpieIcons
     public const string Check = "M5,13 L10,18 L19,7";
     public const string Close = "M6,6 L18,18 M18,6 L6,18";
     public const string Minimize = "M5,12 H19";
+    public const string Maximize = "M5,5 H19 V19 H5 Z";
+    public const string Capture = "M4,8 V5 A1,1 0 0 1 5,4 H8 M16,4 H19 A1,1 0 0 1 20,5 V8 M20,16 V19 A1,1 0 0 1 19,20 H16 M8,20 H5 A1,1 0 0 1 4,19 V16 M9,12 A3,3 0 1 0 15,12 A3,3 0 1 0 9,12";
+    public const string WindowSnap = "M4,6 A2,2 0 0 1 6,4 H18 A2,2 0 0 1 20,6 V18 A2,2 0 0 1 18,20 H6 A2,2 0 0 1 4,18 Z M4,9 H20";
+    public const string ImageFile = "M4,6 A2,2 0 0 1 6,4 H18 A2,2 0 0 1 20,6 V18 A2,2 0 0 1 18,20 H6 A2,2 0 0 1 4,18 Z M5,16 L10,11 L14,15 L17,12 L20,15";
+    public const string Settings = "M12,8.5 A3.5,3.5 0 1 0 12.01,8.5 Z M12,3 V5 M12,19 V21 M3,12 H5 M19,12 H21 M5.6,5.6 L7.1,7.1 M16.9,16.9 L18.4,18.4 M5.6,18.4 L7.1,16.9 M16.9,7.1 L18.4,5.6";
+    public const string Power = "M12,3 V12 M7.5,5.8 A7,7 0 1 0 16.5,5.8";
     public const string Pause = "M8,5 V19 M16,5 V19";
     public const string Play = "M7,5 L19,12 L7,19 Z";
     public const string Stop = "M6,6 H18 V18 H6 Z";

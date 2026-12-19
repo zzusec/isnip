@@ -26,22 +26,23 @@ public static class MagpieUiKit
         {
             e.Handled = true;
             pressedInside = true;
-            target.CaptureMouse();
+            target.Opacity = 0.78;
         };
         target.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
-            var wasPressed = pressedInside;
-            pressedInside = false;
-            if (target.IsMouseCaptured) target.ReleaseMouseCapture();
-            if (wasPressed)
+            target.Opacity = 1.0;
+            if (pressedInside)
             {
-                var p = e.GetPosition(target);
-                if (p.X >= -6 && p.Y >= -6 && p.X <= target.ActualWidth + 6 && p.Y <= target.ActualHeight + 6)
-                    onClick();
+                pressedInside = false;
+                onClick();
             }
         };
-        target.LostMouseCapture += (_, _) => pressedInside = false;
+        target.MouseLeave += (_, _) =>
+        {
+            pressedInside = false;
+            target.Opacity = 1.0;
+        };
     }
 
     public static void ApplyCrispRenderingAndChrome(Window win, bool resizable = true, double captionHeight = 46)
@@ -454,6 +455,7 @@ public static class MagpieUiKit
             controls.Children.Add(minBtn);
         }
 
+        var closeGlyph = (System.Windows.Shapes.Path)MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8);
         var closeBtn = new Border
         {
             Width = 28,
@@ -461,17 +463,17 @@ public static class MagpieUiKit
             CornerRadius = new CornerRadius(7),
             Background = WpfBrushes.Transparent,
             Cursor = WpfCursors.Hand,
-            Child = MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8)
+            Child = closeGlyph
         };
         closeBtn.MouseEnter += (_, _) =>
         {
             closeBtn.Background = theme.Danger;
-            closeBtn.Child = MagpieIcons.CreateIcon(MagpieIcons.Close, WpfBrushes.White, size: 12, strokeThickness: 1.8);
+            closeGlyph.Stroke = WpfBrushes.White;
         };
         closeBtn.MouseLeave += (_, _) =>
         {
             closeBtn.Background = WpfBrushes.Transparent;
-            closeBtn.Child = MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8);
+            closeGlyph.Stroke = theme.InkSecondary;
         };
         MakeClickable(closeBtn, () => win.Close());
         WindowChrome.SetIsHitTestVisibleInChrome(controls, true);
