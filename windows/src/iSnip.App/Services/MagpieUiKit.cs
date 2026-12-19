@@ -18,6 +18,32 @@ namespace iSnip.App.Services;
 /// </summary>
 public static class MagpieUiKit
 {
+    public static void MakeClickable(Border target, Action onClick)
+    {
+        WindowChrome.SetIsHitTestVisibleInChrome(target, true);
+        var pressedInside = false;
+        target.MouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            pressedInside = true;
+            target.CaptureMouse();
+        };
+        target.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            var wasPressed = pressedInside;
+            pressedInside = false;
+            if (target.IsMouseCaptured) target.ReleaseMouseCapture();
+            if (wasPressed)
+            {
+                var p = e.GetPosition(target);
+                if (p.X >= -6 && p.Y >= -6 && p.X <= target.ActualWidth + 6 && p.Y <= target.ActualHeight + 6)
+                    onClick();
+            }
+        };
+        target.LostMouseCapture += (_, _) => pressedInside = false;
+    }
+
     public static void ApplyCrispRenderingAndChrome(Window win, bool resizable = true, double captionHeight = 46)
     {
         win.UseLayoutRounding = true;
@@ -162,13 +188,12 @@ public static class MagpieUiKit
         }
 
         Refresh();
-        track.MouseLeftButtonUp += (_, e) =>
+        MakeClickable(track, () =>
         {
-            e.Handled = true;
             value = !value;
             Refresh();
             onChanged(value);
-        };
+        });
         return track;
     }
 
@@ -215,14 +240,13 @@ public static class MagpieUiKit
                 Cursor = WpfCursors.Hand,
                 Child = tb
             };
-            pill.MouseLeftButtonUp += (_, e) =>
+            MakeClickable(pill, () =>
             {
-                e.Handled = true;
                 if (EqualityComparer<T>.Default.Equals(current, v)) return;
                 current = v;
                 Refresh();
                 onSelected(v);
-            };
+            });
             items.Add((v, pill, tb));
             panel.Children.Add(pill);
         }
@@ -287,7 +311,7 @@ public static class MagpieUiKit
         };
         pill.MouseEnter += (_, _) => pill.Background = hoverBg;
         pill.MouseLeave += (_, _) => pill.Background = bg;
-        pill.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
+        MakeClickable(pill, onClick);
         return pill;
     }
 
@@ -336,7 +360,7 @@ public static class MagpieUiKit
         };
         pill.MouseEnter += (_, _) => pill.Background = theme.HoverSurface;
         pill.MouseLeave += (_, _) => pill.Background = theme.CardBg;
-        pill.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
+        MakeClickable(pill, onClick);
         return pill;
     }
 
@@ -391,12 +415,11 @@ public static class MagpieUiKit
         pill.Tag = (Action)(() => SyncState(false));
         pill.MouseEnter += (_, _) => SyncState(true);
         pill.MouseLeave += (_, _) => SyncState(false);
-        pill.MouseLeftButtonUp += (_, e) =>
+        MakeClickable(pill, () =>
         {
-            e.Handled = true;
             onClick();
             SyncState(true);
-        };
+        });
         return pill;
     }
 
@@ -450,7 +473,9 @@ public static class MagpieUiKit
             closeBtn.Background = WpfBrushes.Transparent;
             closeBtn.Child = MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8);
         };
-        closeBtn.MouseLeftButtonUp += (_, e) => { e.Handled = true; win.Close(); };
+        MakeClickable(closeBtn, () => win.Close());
+        WindowChrome.SetIsHitTestVisibleInChrome(controls, true);
+        controls.MouseLeftButtonDown += (_, e) => e.Handled = true;
         controls.Children.Add(closeBtn);
 
         DockPanel.SetDock(controls, Dock.Right);
@@ -505,7 +530,7 @@ public static class MagpieUiKit
         };
         header.MouseLeftButtonDown += (_, e) =>
         {
-            if (e.ButtonState == MouseButtonState.Pressed) win.DragMove();
+            if (!e.Handled && e.LeftButton == MouseButtonState.Pressed) win.DragMove();
         };
         return header;
     }

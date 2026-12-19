@@ -142,9 +142,23 @@ public sealed class CaptureOverlayWindow : Window
             FontWeight = FontWeights.SemiBold
         };
         _inlineTextBox.KeyDown += InlineTextBox_KeyDown;
+        _inlineTextBox.LostKeyboardFocus += (_, _) => CommitInlineText();
         root.Children.Add(_inlineTextBox);
 
         Content = root;
+
+        SourceInitialized += (_, _) =>
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            Interop.NativeMethods.SetWindowPos(
+                hwnd,
+                Interop.NativeMethods.HWND_TOPMOST,
+                _snapshot.VirtualLeft,
+                _snapshot.VirtualTop,
+                _snapshot.Width,
+                _snapshot.Height,
+                Interop.NativeMethods.SWP_SHOWWINDOW);
+        };
 
         Loaded += (_, _) =>
         {
@@ -160,6 +174,13 @@ public sealed class CaptureOverlayWindow : Window
             Height = _snapshot.Height / _dpiScaleY;
             _canvas.Width = Width;
             _canvas.Height = Height;
+
+            if (Interop.NativeMethods.GetCursorPos(out var cur))
+            {
+                _lastMousePt = new ASPoint(cur.X - _snapshot.VirtualLeft, cur.Y - _snapshot.VirtualTop);
+                UpdateHoveredWindow(_lastMousePt);
+            }
+
             Activate();
             Focus();
             _canvas.InvalidateVisual();
@@ -250,6 +271,7 @@ public sealed class CaptureOverlayWindow : Window
         pill.Tag = (Action)(() => Sync(false));
         pill.MouseEnter += (_, _) => { Sync(true); ShowInstantHoverTip(pill, hoverLabel); };
         pill.MouseLeave += (_, _) => { Sync(false); HideInstantHoverTip(); };
+        pill.MouseLeftButtonDown += (_, e) => e.Handled = true;
         pill.MouseLeftButtonUp += (_, e) => { e.Handled = true; HideInstantHoverTip(); onClick(); Sync(true); };
         return pill;
     }
@@ -267,26 +289,26 @@ public sealed class CaptureOverlayWindow : Window
             Background = theme.RowDivider
         });
 
-        // Zone 1: 10 Vector annotation tools (exact macOS 10-tool order)
-        (AnnotationTool Tool, string Icon, string Key)[] tools =
+        // Zone 1: 10 Vector annotation tools (exact 1-9, 0 visual order)
+        (AnnotationTool Tool, string Icon, string Key, string Digit)[] tools =
         [
-            (AnnotationTool.Rect, MagpieIcons.Rect, "tool.rect"),
-            (AnnotationTool.Ellipse, MagpieIcons.Ellipse, "tool.ellipse"),
-            (AnnotationTool.Line, MagpieIcons.Line, "tool.line"),
-            (AnnotationTool.Arrow, MagpieIcons.Arrow, "tool.arrow"),
-            (AnnotationTool.Freehand, MagpieIcons.Freehand, "tool.freehand"),
-            (AnnotationTool.Highlight, MagpieIcons.Highlight, "tool.highlight"),
-            (AnnotationTool.Blur, MagpieIcons.Blur, "tool.blur"),
-            (AnnotationTool.Text, MagpieIcons.Text, "tool.text"),
-            (AnnotationTool.Number, MagpieIcons.Counter, "tool.number"),
-            (AnnotationTool.Glow, MagpieIcons.Spotlight, "tool.glow")
+            (AnnotationTool.Rect, MagpieIcons.Rect, "tool.rect", "1"),
+            (AnnotationTool.Ellipse, MagpieIcons.Ellipse, "tool.ellipse", "2"),
+            (AnnotationTool.Line, MagpieIcons.Line, "tool.line", "3"),
+            (AnnotationTool.Arrow, MagpieIcons.Arrow, "tool.arrow", "4"),
+            (AnnotationTool.Freehand, MagpieIcons.Freehand, "tool.freehand", "5"),
+            (AnnotationTool.Highlight, MagpieIcons.Highlight, "tool.highlight", "6"),
+            (AnnotationTool.Blur, MagpieIcons.Blur, "tool.blur", "7"),
+            (AnnotationTool.Text, MagpieIcons.Text, "tool.text", "8"),
+            (AnnotationTool.Number, MagpieIcons.Counter, "tool.number", "9"),
+            (AnnotationTool.Glow, MagpieIcons.Spotlight, "tool.glow", "0")
         ];
 
-        foreach (var (tool, icon, key) in tools)
+        foreach (var (tool, icon, key, digit) in tools)
         {
             if (!_config.IsToolbarSlotVisible(key)) continue;
             var t = tool;
-            var btn = MakeBarIcon(theme, icon, $"{t.DisplayName()} · {((int)t + 1) % 10}", () => SelectTool(t), isActive: () => _activeTool == t);
+            var btn = MakeBarIcon(theme, icon, $"{t.DisplayName()} · {digit}", () => SelectTool(t), isActive: () => _activeTool == t);
             _toolButtons.Add(btn);
             panel.Children.Add(btn);
         }
@@ -393,12 +415,21 @@ public sealed class CaptureOverlayWindow : Window
                 Cursor = WpfCursors.Hand,
                 Child = dot
             };
+            pill.MouseLeftButtonDown += (_, e) => e.Handled = true;
             pill.MouseLeftButtonUp += (_, e) =>
             {
                 e.Handled = true;
                 _config.StrokeWidth = widthVal;
                 _config.FontSize = 14 + widthVal * 1.5;
                 _config.BlurRadius = (int)(8 + widthVal * 2.5);
+                if (_doc.GetSelected() is { } sel)
+                {
+                    _doc.RecordSnapshot();
+                    sel.StrokeWidth = widthVal * _dpiScaleX;
+                    sel.FontSize = _config.FontSize * _dpiScaleX;
+                    sel.BlurRadius = _config.BlurRadius;
+                    _canvas.InvalidateVisual();
+                }
                 _config.Save();
                 RefreshSubToolbarStates();
             };
@@ -427,10 +458,17 @@ public sealed class CaptureOverlayWindow : Window
             Cursor = WpfCursors.Hand,
             Child = fillText
         };
+        _fillTogglePill.MouseLeftButtonDown += (_, e) => e.Handled = true;
         _fillTogglePill.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
             _config.FillShape = !_config.FillShape;
+            if (_doc.GetSelected() is { } sel)
+            {
+                _doc.RecordSnapshot();
+                sel.Filled = _config.FillShape;
+                _canvas.InvalidateVisual();
+            }
             _config.Save();
             RefreshSubToolbarStates();
         };
@@ -459,10 +497,17 @@ public sealed class CaptureOverlayWindow : Window
                 Cursor = WpfCursors.Hand,
                 Child = dot
             };
+            ring.MouseLeftButtonDown += (_, e) => e.Handled = true;
             ring.MouseLeftButtonUp += (_, e) =>
             {
                 e.Handled = true;
                 _config.Swatches[_config.SelectedColorIndex] = c;
+                if (_doc.GetSelected() is { } sel)
+                {
+                    _doc.RecordSnapshot();
+                    sel.Color = c;
+                    _canvas.InvalidateVisual();
+                }
                 _config.Save();
                 RefreshSubToolbarStates();
             };
@@ -593,7 +638,7 @@ public sealed class CaptureOverlayWindow : Window
             _inlineTextBox.Text = "";
             e.Handled = true;
         }
-        else if (e.Key == WpfKey.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        else if (e.Key == WpfKey.Enter && !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
         {
             CommitInlineText();
             e.Handled = true;
@@ -743,15 +788,15 @@ public sealed class CaptureOverlayWindow : Window
             switch (e.Key)
             {
                 case WpfKey.D1: SelectTool(AnnotationTool.Rect); e.Handled = true; return;
-                case WpfKey.D2: SelectTool(AnnotationTool.Arrow); e.Handled = true; return;
-                case WpfKey.D3: SelectTool(AnnotationTool.Text); e.Handled = true; return;
-                case WpfKey.D4: SelectTool(AnnotationTool.Highlight); e.Handled = true; return;
-                case WpfKey.D5: SelectTool(AnnotationTool.Blur); e.Handled = true; return;
-                case WpfKey.D6: SelectTool(AnnotationTool.Glow); e.Handled = true; return;
-                case WpfKey.D7: SelectTool(AnnotationTool.Number); e.Handled = true; return;
-                case WpfKey.D8: SelectTool(AnnotationTool.Line); e.Handled = true; return;
-                case WpfKey.D9: SelectTool(AnnotationTool.Ellipse); e.Handled = true; return;
-                case WpfKey.D0: SelectTool(AnnotationTool.Freehand); e.Handled = true; return;
+                case WpfKey.D2: SelectTool(AnnotationTool.Ellipse); e.Handled = true; return;
+                case WpfKey.D3: SelectTool(AnnotationTool.Line); e.Handled = true; return;
+                case WpfKey.D4: SelectTool(AnnotationTool.Arrow); e.Handled = true; return;
+                case WpfKey.D5: SelectTool(AnnotationTool.Freehand); e.Handled = true; return;
+                case WpfKey.D6: SelectTool(AnnotationTool.Highlight); e.Handled = true; return;
+                case WpfKey.D7: SelectTool(AnnotationTool.Blur); e.Handled = true; return;
+                case WpfKey.D8: SelectTool(AnnotationTool.Text); e.Handled = true; return;
+                case WpfKey.D9: SelectTool(AnnotationTool.Number); e.Handled = true; return;
+                case WpfKey.D0: SelectTool(AnnotationTool.Glow); e.Handled = true; return;
                 case WpfKey.S: CommitLongshot(); e.Handled = true; return;
                 case WpfKey.V: CommitRecord(); e.Handled = true; return;
                 case WpfKey.T: CommitOcr(false); e.Handled = true; return;

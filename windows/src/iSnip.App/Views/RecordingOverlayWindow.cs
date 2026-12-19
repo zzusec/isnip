@@ -96,6 +96,7 @@ public sealed class RecordingOverlayWindow : Window
         };
         _startStopBtn.MouseEnter += (_, _) => _startStopBtn.Background = theme.DangerHover;
         _startStopBtn.MouseLeave += (_, _) => _startStopBtn.Background = theme.Danger;
+        _startStopBtn.MouseLeftButtonDown += (_, e) => e.Handled = true;
         _startStopBtn.MouseLeftButtonUp += async (_, e) => { e.Handled = true; await StartOrStopAsync(); };
 
         var closeBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Close, Strings.Tr("关闭", "Close"), () =>
@@ -120,7 +121,7 @@ public sealed class RecordingOverlayWindow : Window
         };
 
         Content = bar;
-        MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
+        MouseLeftButtonDown += (_, e) => { if (!e.Handled && e.LeftButton == MouseButtonState.Pressed) DragMove(); };
 
         Loaded += (_, _) =>
         {
@@ -181,6 +182,7 @@ public sealed class RecordingOverlayWindow : Window
             Cursor = WpfCursors.Hand,
             Child = tb
         };
+        b.MouseLeftButtonDown += (_, e) => e.Handled = true;
         b.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
         return b;
     }

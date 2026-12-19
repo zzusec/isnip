@@ -17,6 +17,8 @@ namespace iSnip.App;
 public partial class App : WpfApplication
 {
     private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _showSettingsSignal;
+    private CancellationTokenSource? _signalCts;
     private AppConfig _config = new();
     private GlobalHotkeyService? _hotkeys;
     private NotifyIcon? _trayIcon;
@@ -50,12 +52,43 @@ public partial class App : WpfApplication
             return;
         }
 
+        var testUiIdx = Array.FindIndex(e.Args, a => a.Equals("--test-ui-interactions", StringComparison.OrdinalIgnoreCase));
+        if (testUiIdx >= 0)
+        {
+            var code = await RunUiInteractionSelfTestAsync();
+            Shutdown(code);
+            return;
+        }
+
         _singleInstanceMutex = new Mutex(true, "Local\\iSnipWindowsSingleInstance_v1", out var createdNew);
         if (!createdNew)
         {
+            try
+            {
+                using var evt = EventWaitHandle.OpenExisting("Local\\iSnipWindowsShowSettings_v1");
+                evt.Set();
+            }
+            catch { }
             Shutdown(0);
             return;
         }
+
+        _showSettingsSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\iSnipWindowsShowSettings_v1");
+        _signalCts = new CancellationTokenSource();
+        _ = Task.Run(() =>
+        {
+            while (!_signalCts.IsCancellationRequested)
+            {
+                if (_showSettingsSignal.WaitOne(500))
+                {
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        OpenSettings();
+                        ToastNotificationWindow.Show(Strings.Tr("iSnip 已在系统托盘运行（按 Alt+A 截图）", "iSnip is running in tray (Alt+A to capture)"));
+                    });
+                }
+            }
+        });
 
         _config = AppConfig.Load();
         Strings.Current = _config.Language;
@@ -133,13 +166,19 @@ public partial class App : WpfApplication
         }
 
         var hk = _config.Hotkeys;
-        menu.Items.Add(Item(Strings.Tr("截图", "Screenshot"), () => StartCapture(CaptureStartMode.Normal), hk.Screenshot.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("独立窗体截图", "Window Capture"), () => StartCapture(CaptureStartMode.Window), hk.WindowCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("页面长截图", "Longshot"), StartLongshotFlow, hk.LongshotCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("屏幕录像", "Screen Recording"), StartRecordingFlow, hk.RecordCapture.FormatDisplay()));
+        void DeferredCapture(CaptureStartMode mode)
+        {
+            _trayIcon?.ContextMenuStrip?.Close();
+            _ = Task.Delay(150).ContinueWith(_ => Dispatcher.Invoke(() => StartCapture(mode)));
+        }
+
+        menu.Items.Add(Item(Strings.Tr("截图", "Screenshot"), () => DeferredCapture(CaptureStartMode.Normal), hk.Screenshot.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("独立窗体截图", "Window Capture"), () => DeferredCapture(CaptureStartMode.Window), hk.WindowCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("页面长截图", "Longshot"), () => { _trayIcon?.ContextMenuStrip?.Close(); _ = Task.Delay(150).ContinueWith(_ => Dispatcher.Invoke(StartLongshotFlow)); }, hk.LongshotCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("屏幕录像", "Screen Recording"), () => { _trayIcon?.ContextMenuStrip?.Close(); _ = Task.Delay(150).ContinueWith(_ => Dispatcher.Invoke(StartRecordingFlow)); }, hk.RecordCapture.FormatDisplay()));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Item(Strings.Tr("框选 OCR 识字", "OCR Capture"), () => StartCapture(CaptureStartMode.OcrDirect), hk.OcrCapture.FormatDisplay()));
-        menu.Items.Add(Item(Strings.Tr("截图翻译", "Screenshot Translate"), () => StartCapture(CaptureStartMode.TranslateDirect), hk.TranslateCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("框选 OCR 识字", "OCR Capture"), () => DeferredCapture(CaptureStartMode.OcrDirect), hk.OcrCapture.FormatDisplay()));
+        menu.Items.Add(Item(Strings.Tr("截图翻译", "Screenshot Translate"), () => DeferredCapture(CaptureStartMode.TranslateDirect), hk.TranslateCapture.FormatDisplay()));
         menu.Items.Add(Item(Strings.Tr("划词翻译", "Selection Translate"), TriggerSelectionTranslate, hk.TranslateSelection.FormatDisplay()));
         menu.Items.Add(Item(Strings.Tr("图片识字…", "OCR Image File..."), OpenImageFileForOcr));
         menu.Items.Add(new ToolStripSeparator());
@@ -380,6 +419,8 @@ public partial class App : WpfApplication
 
     private void QuitApp()
     {
+        _signalCts?.Cancel();
+        _showSettingsSignal?.Dispose();
         _hotkeys?.Dispose();
         if (_trayIcon != null)
         {
@@ -567,6 +608,68 @@ public partial class App : WpfApplication
         catch (Exception ex)
         {
             File.WriteAllText(Path.Combine(outDir, "snapshot-error.txt"), ex.ToString());
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// Live interactive-desktop click verification: opens Settings, OCR, and Recording windows,
+    /// moves the real Win32 cursor to each top-right Close (X) button and sends a real left click,
+    /// asserting every window actually closes.
+    /// </summary>
+    private static async Task<int> RunUiInteractionSelfTestAsync()
+    {
+        var outFile = Path.Combine(Path.GetTempPath(), "isnip-ui-click-test.txt");
+        var log = new List<string>();
+        try
+        {
+            var cfg = new AppConfig();
+            MagpieTheme.Mode = AppThemeMode.Dark;
+
+            async Task VerifyCloseClickAsync(string name, Window win, int rightOffsetPx, int topOffsetPx)
+            {
+                var closed = false;
+                win.Closed += (_, _) => closed = true;
+                win.Show();
+                win.Activate();
+                await Task.Delay(350);
+
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+                if (!NativeMethods.GetWindowRect(hwnd, out var r))
+                    throw new Exception($"{name}: GetWindowRect failed");
+
+                var src = PresentationSource.FromVisual(win);
+                var scaleX = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+                var scaleY = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+                var clickX = r.Right - (int)Math.Round(rightOffsetPx * scaleX);
+                var clickY = r.Top + (int)Math.Round(topOffsetPx * scaleY);
+
+                NativeMethods.SendLeftClickAt(clickX, clickY);
+                for (var i = 0; i < 20 && !closed; i++) await Task.Delay(50);
+                if (!closed)
+                {
+                    win.Close();
+                    throw new Exception($"{name}: clicking X at ({clickX},{clickY}) in rect ({r.Left},{r.Top},{r.Right},{r.Bottom}) did NOT close window!");
+                }
+                log.Add($"[PASS] {name}: real mouse click on Close (X) at ({clickX},{clickY}) closed window cleanly");
+            }
+
+            // SettingsWindow: closeBtn is 28x28, margin right 14, inside 50px header => center ~ right-28, top+25
+            await VerifyCloseClickAsync("SettingsWindow", new SettingsWindow(cfg, () => { }), rightOffsetPx: 29, topOffsetPx: 26);
+
+            // OcrResultWindow: closeBtn is 28x28, margin right 10, inside 44px header => center ~ right-24, top+22
+            await VerifyCloseClickAsync("OcrResultWindow", new OcrResultWindow(cfg, null, "Test"), rightOffsetPx: 25, topOffsetPx: 23);
+
+            // RecordingOverlayWindow: closeBtn is rightmost 28x28 inside 12px outer margin + 8px bar padding => center ~ right-34, top+32
+            await VerifyCloseClickAsync("RecordingOverlayWindow", new RecordingOverlayWindow(cfg, new PixelRect(100, 100, 640, 480)), rightOffsetPx: 34, topOffsetPx: 33);
+
+            File.WriteAllLines(outFile, log);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            log.Add($"[FAIL] {ex}");
+            File.WriteAllLines(outFile, log);
             return 1;
         }
     }

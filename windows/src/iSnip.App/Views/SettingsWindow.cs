@@ -47,6 +47,22 @@ public sealed class SettingsWindow : Window
         MagpieUiKit.ApplyCrispRenderingAndChrome(this, resizable: true);
 
         Loaded += (_, _) => ApplyWindowChromeStyle();
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == WpfKey.Escape)
+            {
+                if (!string.IsNullOrEmpty(_searchQuery))
+                {
+                    _searchQuery = "";
+                    BuildShell();
+                }
+                else
+                {
+                    Close();
+                }
+                e.Handled = true;
+            }
+        };
         BuildShell();
     }
 
@@ -140,7 +156,9 @@ public sealed class SettingsWindow : Window
             closeBtn.Background = WpfBrushes.Transparent;
             closeBtn.Child = MagpieIcons.CreateIcon(MagpieIcons.Close, theme.InkSecondary, size: 12, strokeThickness: 1.8);
         };
-        closeBtn.MouseLeftButtonUp += (_, e) => { e.Handled = true; Close(); };
+        MagpieUiKit.MakeClickable(closeBtn, () => Close());
+        System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(rightControls, true);
+        rightControls.MouseLeftButtonDown += (_, e) => e.Handled = true;
         rightControls.Children.Add(closeBtn);
 
         DockPanel.SetDock(rightControls, Dock.Right);
@@ -183,7 +201,14 @@ public sealed class SettingsWindow : Window
         });
         headerDock.Children.Add(leftBrand);
         headerDock.Background = WpfBrushes.Transparent;
-        headerDock.MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) DragMove(); };
+        headerDock.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.Handled || e.LeftButton != MouseButtonState.Pressed) return;
+            if (e.ClickCount == 2)
+                WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            else
+                DragMove();
+        };
 
         // Row 2: Horizontal Category Pill Tabs + Live Search Input
         (string Title, Func<UIElement> Builder)[] tabDefs =
@@ -220,12 +245,11 @@ public sealed class SettingsWindow : Window
             };
             pill.MouseEnter += (_, _) => { if (_activeTabIndex != idx || !string.IsNullOrWhiteSpace(_searchQuery)) pill.Background = theme.NavHoverPill; };
             pill.MouseLeave += (_, _) => { if (_activeTabIndex != idx || !string.IsNullOrWhiteSpace(_searchQuery)) pill.Background = WpfBrushes.Transparent; };
-            pill.MouseLeftButtonUp += (_, e) =>
+            MagpieUiKit.MakeClickable(pill, () =>
             {
-                e.Handled = true;
                 _searchQuery = "";
                 SelectTab(idx);
-            };
+            });
             _tabs.Add((pill, lbl, tabDefs[i].Title, tabDefs[i].Builder));
             tabStrip.Children.Add(pill);
         }
@@ -638,16 +662,15 @@ public sealed class SettingsWindow : Window
             }
 
             RefreshChip();
-            chip.MouseLeftButtonUp += (_, e) =>
+            MagpieUiKit.MakeClickable(chip, () =>
             {
-                e.Handled = true;
                 visible = !visible;
                 if (visible) _config.HiddenToolbarSlots.Remove(k);
                 else _config.HiddenToolbarSlots.Add(k);
                 RefreshChip();
                 RefreshLivePreview();
                 SaveAndNotify();
-            };
+            });
             wrap.Children.Add(chip);
         }
 
@@ -801,12 +824,11 @@ public sealed class SettingsWindow : Window
                 ToolTip = c.HexString,
                 Child = dot
             };
-            ring.MouseLeftButtonUp += (_, e) =>
+            MagpieUiKit.MakeClickable(ring, () =>
             {
-                e.Handled = true;
                 _config.Swatches[_config.SelectedColorIndex] = c;
                 SaveAndNotify(rebuildUi: true);
-            };
+            });
             swatchesPanel.Children.Add(ring);
         }
 

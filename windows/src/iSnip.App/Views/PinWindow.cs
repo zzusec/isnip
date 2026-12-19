@@ -120,10 +120,17 @@ public sealed class PinWindow : Window
 
     private ContextMenu BuildContextMenu()
     {
-        var menu = new ContextMenu();
+        var theme = MagpieTheme.Current;
+        var menu = new ContextMenu
+        {
+            Background = theme.CardBg,
+            Foreground = theme.InkPrimary,
+            BorderBrush = theme.CardBorder,
+            BorderThickness = new Thickness(1)
+        };
         MenuItem Item(string title, Action onClick)
         {
-            var mi = new MenuItem { Header = title };
+            var mi = new MenuItem { Header = title, Foreground = theme.InkPrimary };
             mi.Click += (_, _) => onClick();
             return mi;
         }
