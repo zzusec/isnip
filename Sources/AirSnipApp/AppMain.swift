@@ -248,15 +248,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
-        if !others.isEmpty {
+        guard !others.isEmpty else { return }
+        // A second background launch at login must not activate the running copy.
+        if CommandLine.arguments.contains("--open-settings") {
             DistributedNotificationCenter.default().postNotificationName(
                 singleInstanceActivateNotification,
                 object: nil,
                 userInfo: nil,
                 deliverImmediately: true
             )
-            exit(0)
         }
+        exit(0)
     }
 
     public func updateConfig(_ mutate: (inout AirSnipConfig) -> Void) {
@@ -1165,7 +1167,13 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    nonisolated static func isLoginOrRestore(_ event: NSAppleEventDescriptor?) -> Bool {
+        event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+            || event?.paramDescriptor(forKeyword: keyAERestoreAppState)?.enumCodeValue == kAEYes
+    }
+
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !Self.isLoginOrRestore(NSAppleEventManager.shared().currentAppleEvent) else { return false }
         controller?.openSettings()
         return true
     }

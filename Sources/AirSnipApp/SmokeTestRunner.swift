@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -949,6 +950,18 @@ public enum SmokeTestRunner {
 
     public static func run() -> Bool {
         do {
+            let reopen = NSAppleEventDescriptor(
+                eventClass: kCoreEventClass, eventID: kAEReopenApplication, targetDescriptor: nil,
+                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+            )
+            guard !AirSnipAppDelegate.isLoginOrRestore(reopen) else { return false }
+            reopen.setParam(.init(enumCode: keyAELaunchedAsLogInItem), forKeyword: keyAEPropData)
+            guard AirSnipAppDelegate.isLoginOrRestore(reopen) else { return false }
+            reopen.removeParamDescriptor(withKeyword: keyAEPropData)
+            reopen.setParam(.init(enumCode: kAEYes), forKeyword: keyAERestoreAppState)
+            guard AirSnipAppDelegate.isLoginOrRestore(reopen) else { return false }
+            print("[smoke] PASS: 区分手动打开、登录启动和会话恢复")
+
             print("[smoke] 1/8 验证配置往返、无损压缩默认开启与 25 项工具栏可见性...")
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

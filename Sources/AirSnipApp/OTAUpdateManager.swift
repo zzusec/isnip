@@ -240,7 +240,7 @@ public final class OTAUpdateManager: ObservableObject {
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.initialCheckDelaySeconds * 1_000_000_000)
             guard let self, self.appController?.config.autoCheckUpdate == true else { return }
-            await self.performCheck(userInitiated: false)
+            await self.performCheck(userInitiated: false, allowAutomaticPrompt: false)
         }
     }
 
@@ -318,7 +318,7 @@ public final class OTAUpdateManager: ObservableObject {
         }
     }
 
-    public func performCheck(userInitiated: Bool) async {
+    public func performCheck(userInitiated: Bool, allowAutomaticPrompt: Bool = true) async {
         guard !phase.isBusy, !isCheckingInFlight else { return }
         isCheckingInFlight = true
         promotedToManualCheck = false
@@ -357,7 +357,7 @@ public final class OTAUpdateManager: ObservableObject {
             let isSkipped = appController?.config.skippedVersion == rel.version
             if effectiveUserInitiated {
                 presentUpdateWindow()
-            } else if !isSkipped && !autoPromptedVersions.contains(rel.version) {
+            } else if allowAutomaticPrompt && !isSkipped && !autoPromptedVersions.contains(rel.version) {
                 autoPromptedVersions.insert(rel.version)
                 presentUpdateWindow()
             }

@@ -61,15 +61,19 @@ public partial class App : WpfApplication
             return;
         }
 
+        var startMinimized = e.Args.Contains("--minimized", StringComparer.OrdinalIgnoreCase);
         _singleInstanceMutex = new Mutex(true, "Local\\iSnipWindowsSingleInstance_v1", out var createdNew);
         if (!createdNew)
         {
-            try
+            if (!startMinimized)
             {
-                using var evt = EventWaitHandle.OpenExisting("Local\\iSnipWindowsShowSettings_v1");
-                evt.Set();
+                try
+                {
+                    using var evt = EventWaitHandle.OpenExisting("Local\\iSnipWindowsShowSettings_v1");
+                    evt.Set();
+                }
+                catch { }
             }
-            catch { }
             Shutdown(0);
             return;
         }
@@ -101,24 +105,25 @@ public partial class App : WpfApplication
 
         InitTrayIcon();
 
-        if (!e.Args.Contains("--minimized", StringComparer.OrdinalIgnoreCase))
+        if (!startMinimized)
         {
             OpenSettings();
         }
 
         if (_config.AutoCheckUpdates)
         {
-            _ = Task.Run(async () =>
+            await Task.Delay(5000);
+            var info = await StartupAndUpdateService.CheckForUpdatesAsync();
+            if (info == null) return;
+            if (startMinimized)
             {
-                await Task.Delay(5000);
-                var info = await StartupAndUpdateService.CheckForUpdatesAsync();
-                if (info != null)
-                {
-                    ToastNotificationWindow.Show(Strings.Tr(
-                        $"发现 iSnip 新版本 v{info.Version}，可在设置中查看更新",
-                        $"iSnip v{info.Version} is available in Settings"), 4000);
-                }
-            });
+                if (_trayIcon != null)
+                    _trayIcon.Text = $"iSnip v{AppConfig.CurrentVersion} · " + Strings.Tr("有可用更新", "Update available");
+                return;
+            }
+            ToastNotificationWindow.Show(Strings.Tr(
+                $"发现 iSnip 新版本 v{info.Version}，可在设置中查看更新",
+                $"iSnip v{info.Version} is available in Settings"), 4000);
         }
     }
 
