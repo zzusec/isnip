@@ -248,6 +248,7 @@ public final class ScreenRecordingSessionController: ObservableObject {
     public var onRecordingConfigChanged: ((RecordingConfig) -> Void)?
     public var onRecordingStateChanged: ((Phase, TimeInterval) -> Void)?
     public var onFinishRecording: ((ScreenRecordingOutcome, Bool) -> Void)?
+    public var onGIFConversionFailedWithSource: ((URL, Double, Int, Int, String) -> Void)?
     public var onCancel: (() -> Void)?
 
     public init(config: AirSnipConfig) {
@@ -1059,6 +1060,21 @@ public final class ScreenRecordingSessionController: ObservableObject {
                 self.phase = .stopped
                 self.onRecordingStateChanged?(.stopped, 0)
                 self.onFinishRecording?(outcome, forceDialog)
+            } catch let ScreenRecordingError.gifConversionFailedPreservingSource(message, preservedMP4URL) {
+                self.teardownLiveRecordingWindows()
+                self.phase = .stopped
+                self.onRecordingStateChanged?(.stopped, 0)
+                if let handler = self.onGIFConversionFailedWithSource {
+                    handler(preservedMP4URL, self.elapsedSeconds, self.outputPixelWidth, self.outputPixelHeight, message)
+                } else {
+                    ToastHUD.show(
+                        message,
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .systemOrange,
+                        duration: 3.4
+                    )
+                    self.onCancel?()
+                }
             } catch {
                 self.teardownLiveRecordingWindows()
                 self.phase = .stopped

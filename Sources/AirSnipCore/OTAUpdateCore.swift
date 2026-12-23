@@ -305,6 +305,7 @@ if [ ! -d "$staged_app" ] || [ -L "$staged_app" ]; then
 fi
 
 if [ "$old_pid" -gt 0 ] 2>/dev/null; then
+  trap 'cleanup; exit 130' INT TERM HUP
   i=0
   while kill -0 "$old_pid" 2>/dev/null; do
     i=$((i + 1))
@@ -314,6 +315,7 @@ if [ "$old_pid" -gt 0 ] 2>/dev/null; then
     fi
     sleep 0.1
   done
+  trap - INT TERM HUP
 fi
 
 parent_dir=$(dirname "$target_app")

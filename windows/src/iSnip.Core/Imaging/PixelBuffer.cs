@@ -76,6 +76,84 @@ public sealed class PixelBufferRgba
         }
         return new PixelBufferRgba(r.Width, r.Height, outBuf);
     }
+
+    /// <summary>
+    /// Alpha-premultiplied bilinear resampler preserving crisp UI edges and transparent corners.
+    /// </summary>
+    public PixelBufferRgba ResizeBilinear(int targetWidth, int targetHeight)
+    {
+        var dstW = Math.Max(1, targetWidth);
+        var dstH = Math.Max(1, targetHeight);
+        if (dstW == Width && dstH == Height)
+            return new PixelBufferRgba(Width, Height, (byte[])Data.Clone());
+
+        var outData = new byte[dstW * dstH * 4];
+        var scaleX = (double)Width / dstW;
+        var scaleY = (double)Height / dstH;
+        var srcData = Data;
+        var srcW = Width;
+        var srcH = Height;
+
+        for (var dy = 0; dy < dstH; dy++)
+        {
+            var sy = (dy + 0.5) * scaleY - 0.5;
+            var y0 = (int)Math.Floor(sy);
+            var fy = sy - y0;
+            var y0c = Math.Clamp(y0, 0, srcH - 1);
+            var y1c = Math.Clamp(y0 + 1, 0, srcH - 1);
+            var wy0 = 1.0 - fy;
+            var wy1 = fy;
+
+            var row0 = y0c * srcW * 4;
+            var row1 = y1c * srcW * 4;
+            var dstRow = dy * dstW * 4;
+
+            for (var dx = 0; dx < dstW; dx++)
+            {
+                var sx = (dx + 0.5) * scaleX - 0.5;
+                var x0 = (int)Math.Floor(sx);
+                var fx = sx - x0;
+                var x0c = Math.Clamp(x0, 0, srcW - 1);
+                var x1c = Math.Clamp(x0 + 1, 0, srcW - 1);
+                var wx0 = 1.0 - fx;
+                var wx1 = fx;
+
+                var i00 = row0 + x0c * 4;
+                var i10 = row0 + x1c * 4;
+                var i01 = row1 + x0c * 4;
+                var i11 = row1 + x1c * 4;
+
+                var w00 = wx0 * wy0;
+                var w10 = wx1 * wy0;
+                var w01 = wx0 * wy1;
+                var w11 = wx1 * wy1;
+
+                double a00 = srcData[i00 + 3], a10 = srcData[i10 + 3], a01 = srcData[i01 + 3], a11 = srcData[i11 + 3];
+                var aMix = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                var di = dstRow + dx * 4;
+
+                if (aMix <= 0.5)
+                {
+                    outData[di] = 0;
+                    outData[di + 1] = 0;
+                    outData[di + 2] = 0;
+                    outData[di + 3] = 0;
+                    continue;
+                }
+
+                var rPremul = srcData[i00] * a00 * w00 + srcData[i10] * a10 * w10 + srcData[i01] * a01 * w01 + srcData[i11] * a11 * w11;
+                var gPremul = srcData[i00 + 1] * a00 * w00 + srcData[i10 + 1] * a10 * w10 + srcData[i01 + 1] * a01 * w01 + srcData[i11 + 1] * a11 * w11;
+                var bPremul = srcData[i00 + 2] * a00 * w00 + srcData[i10 + 2] * a10 * w10 + srcData[i01 + 2] * a01 * w01 + srcData[i11 + 2] * a11 * w11;
+
+                outData[di] = (byte)Math.Clamp((int)Math.Round(rPremul / aMix), 0, 255);
+                outData[di + 1] = (byte)Math.Clamp((int)Math.Round(gPremul / aMix), 0, 255);
+                outData[di + 2] = (byte)Math.Clamp((int)Math.Round(bPremul / aMix), 0, 255);
+                outData[di + 3] = (byte)Math.Clamp((int)Math.Round(aMix), 0, 255);
+            }
+        }
+
+        return new PixelBufferRgba(dstW, dstH, outData);
+    }
 }
 
 /// <summary>

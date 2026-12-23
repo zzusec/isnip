@@ -132,4 +132,48 @@ final class OTAUpdateTests: XCTestCase {
         proc.waitUntilExit()
         XCTAssertEqual(proc.terminationStatus, 0)
     }
+
+    func testOTAInstallScriptAbortsCleanlyWhenQuitCancelledOrStagedMissing() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-ota-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetApp = tempDir.appendingPathComponent("Target.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetApp, withIntermediateDirectories: true)
+        let markerURL = targetApp.appendingPathComponent("intact.txt")
+        try Data("KEEP".utf8).write(to: markerURL)
+
+        // 1. Missing staged_app exits 2 and cleans stage_root without touching targetApp
+        let badStageRoot = tempDir.appendingPathComponent("bad-stage", isDirectory: true)
+        try FileManager.default.createDirectory(at: badStageRoot, withIntermediateDirectories: true)
+        let pMissing = Process()
+        pMissing.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pMissing.arguments = [
+            "-c", OTAInstallScriptBuilder.atomicSwapScript, "isnip-ota-swap",
+            "0", targetApp.path, badStageRoot.appendingPathComponent("Missing.app").path, badStageRoot.path, "0"
+        ]
+        try pMissing.run()
+        pMissing.waitUntilExit()
+        XCTAssertEqual(pMissing.terminationStatus, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badStageRoot.path))
+        XCTAssertEqual(try Data(contentsOf: markerURL), Data("KEEP".utf8))
+
+        // 2. Waiting on live PID + SIGTERM (simulating user cancelling quit during recording) exits 130 & cleans stage_root
+        let waitStageRoot = tempDir.appendingPathComponent("wait-stage", isDirectory: true)
+        let stagedApp = waitStageRoot.appendingPathComponent("iSnip.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedApp, withIntermediateDirectories: true)
+        let pWait = Process()
+        pWait.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pWait.arguments = [
+            "-c", OTAInstallScriptBuilder.atomicSwapScript, "isnip-ota-swap",
+            "\(ProcessInfo.processInfo.processIdentifier)", targetApp.path, stagedApp.path, waitStageRoot.path, "0"
+        ]
+        try pWait.run()
+        Thread.sleep(forTimeInterval: 0.15)
+        pWait.terminate()
+        pWait.waitUntilExit()
+        XCTAssertEqual(pWait.terminationStatus, 130)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: waitStageRoot.path))
+        XCTAssertEqual(try Data(contentsOf: markerURL), Data("KEEP".utf8))
+    }
 }

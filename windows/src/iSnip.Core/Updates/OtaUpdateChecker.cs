@@ -39,7 +39,7 @@ public static class OtaUpdateChecker
 
     private static int[] ParseSemVer(string v)
     {
-        var parts = v.Split(['.', '-', '+'], StringSplitOptions.RemoveEmptyEntries);
+        var parts = v.Split(new[] { '.', '-', '+' }, StringSplitOptions.RemoveEmptyEntries);
         var nums = new int[3];
         for (var i = 0; i < Math.Min(3, parts.Length); i++)
             int.TryParse(parts[i], out nums[i]);

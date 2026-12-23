@@ -22,4 +22,4 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 
 产物输出在 `windows\dist\`：
 - `windows\dist\iSnip-win-x64\iSnip.exe`（单文件自包含绿色版 + `Helpers\pngquant.exe`、`Helpers\oxipng.exe`）
-- `windows\dist\isnip-windows-x64-v0.3.22.zip` 与 `.sha256`
+- `windows\dist\isnip-windows-x64-v0.3.23.zip` 与 `.sha256`

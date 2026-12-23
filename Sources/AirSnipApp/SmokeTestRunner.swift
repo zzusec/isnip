@@ -585,6 +585,236 @@ public enum SmokeTestRunner {
         return pb
     }
 
+    /// Isolated child-process probe verifying `OutputService.writeCompressedPngIfUnmodified`
+    /// preserves the original file 100% byte-for-byte under `RLIMIT_FSIZE = 4096` partial-write faults.
+    public nonisolated static func runIsolatedWriteFaultProbe(targetFilePath: String) -> Bool {
+        let targetURL = URL(fileURLWithPath: targetFilePath)
+        let original = Data((0..<16_384).map { UInt8(65 + ($0 % 23)) })
+        let replacement = Data(repeating: 0x42, count: 8_192)
+        do {
+            try original.write(to: targetURL, options: .atomic)
+            guard let expected = OutputService.fileFingerprint(at: targetURL) else {
+                return false
+            }
+
+            signal(SIGXFSZ, SIG_IGN)
+            var oldLimit = rlimit()
+            guard getrlimit(RLIMIT_FSIZE, &oldLimit) == 0 else { return false }
+            var limited = oldLimit
+            limited.rlim_cur = 4096
+            guard setrlimit(RLIMIT_FSIZE, &limited) == 0 else { return false }
+
+            let writeOutcome = OutputService.writeCompressedPngIfUnmodified(
+                replacement,
+                to: targetURL,
+                expected: expected
+            )
+            _ = setrlimit(RLIMIT_FSIZE, &oldLimit)
+
+            let after = try Data(contentsOf: targetURL)
+            let dirItems = (try? FileManager.default.contentsOfDirectory(
+                at: targetURL.deletingLastPathComponent(),
+                includingPropertiesForKeys: nil,
+                options: []
+            )) ?? []
+            let leftoverStaging = dirItems.filter { $0.lastPathComponent.contains(".isnip-opt-") }
+            return writeOutcome == nil && after == original && leftoverStaging.isEmpty
+        } catch {
+            return false
+        }
+    }
+
+    static func countRedCenterFrames(in videoURL: URL) async throws -> (totalFrames: Int, redFrames: Int) {
+        let asset = AVURLAsset(url: videoURL)
+        let vTracks = try await asset.loadTracks(withMediaType: .video)
+        guard let track = vTracks.first else {
+            return (0, 0)
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let out = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        guard reader.canAdd(out) else { return (0, 0) }
+        reader.add(out)
+        guard reader.startReading() else { return (0, 0) }
+
+        var total = 0
+        var redCount = 0
+        while let sample = out.copyNextSampleBuffer(), let pb = CMSampleBufferGetImageBuffer(sample) {
+            total += 1
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
+                let w = CVPixelBufferGetWidth(pb)
+                let h = CVPixelBufferGetHeight(pb)
+                let bpr = CVPixelBufferGetBytesPerRow(pb)
+                let center = (h / 2) * bpr + (w / 2) * 4
+                let blue = base[center]
+                let red = base[center + 2]
+                if red > 180 && blue < 60 {
+                    redCount += 1
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+        return (total, redCount)
+    }
+
+    static func runAtomicOutputAndRecoveryChecks(in tempDir: URL) -> Bool {
+        let fm = FileManager.default
+        let subDir = tempDir.appendingPathComponent("atomic-recovery-checks", isDirectory: true)
+        try? fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        // 1. IS-02: Partial write failure via child process with RLIMIT_FSIZE=4096 MUST preserve original bytes
+        if let execPath = Bundle.main.executablePath, fm.isExecutableFile(atPath: execPath) {
+            let faultTarget = subDir.appendingPathComponent("write-fault-probe.bin")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: execPath)
+            proc.arguments = ["--write-fault-self-test", faultTarget.path]
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else {
+                    fputs("FAIL: IS-02 RLIMIT_FSIZE partial-write probe corrupted or failed (\(proc.terminationStatus))\n", stderr)
+                    return false
+                }
+            } catch {
+                fputs("FAIL: IS-02 RLIMIT_FSIZE child probe failed to launch: \(error)\n", stderr)
+                return false
+            }
+        }
+
+        // 2. IS-02: User-modified or user-deleted target must NEVER be overwritten or resurrected
+        let conflictTarget = subDir.appendingPathComponent("user-edited.png")
+        let initialBytes = Data("INITIAL_RAW_PNG_CONTENT_1234567890".utf8)
+        let userEditedBytes = Data("USER_EDITED_IMPORTANT_CONTENT_ABCDEF".utf8)
+        let compressedCandidate = Data("SMALL_OPT".utf8)
+        do {
+            try initialBytes.write(to: conflictTarget, options: .atomic)
+            guard let initialFP = OutputService.fileFingerprint(at: conflictTarget) else { return false }
+
+            // User edits target before background task finishes
+            try userEditedBytes.write(to: conflictTarget, options: .atomic)
+            let conflictRes = OutputService.writeCompressedPngIfUnmodified(
+                compressedCandidate,
+                to: conflictTarget,
+                expected: initialFP
+            )
+            guard conflictRes == nil, (try Data(contentsOf: conflictTarget)) == userEditedBytes else {
+                fputs("FAIL: IS-02 writeCompressedPngIfUnmodified overwrote user-edited file\n", stderr)
+                return false
+            }
+
+            // User deletes target before background task finishes -> must NOT resurrect
+            try fm.removeItem(at: conflictTarget)
+            let deletedRes = OutputService.writeCompressedPngIfUnmodified(
+                compressedCandidate,
+                to: conflictTarget,
+                expected: initialFP
+            )
+            guard deletedRes == nil, !fm.fileExists(atPath: conflictTarget.path) else {
+                fputs("FAIL: IS-02 writeCompressedPngIfUnmodified resurrected deleted file\n", stderr)
+                return false
+            }
+
+            // Unmodified target -> atomic swap succeeds cleanly
+            try initialBytes.write(to: conflictTarget, options: .atomic)
+            guard let cleanFP = OutputService.fileFingerprint(at: conflictTarget),
+                  let updatedFP = OutputService.writeCompressedPngIfUnmodified(
+                      compressedCandidate,
+                      to: conflictTarget,
+                      expected: cleanFP
+                  ),
+                  updatedFP.size == UInt64(compressedCandidate.count),
+                  (try Data(contentsOf: conflictTarget)) == compressedCandidate else {
+                fputs("FAIL: IS-02 writeCompressedPngIfUnmodified failed valid atomic swap\n", stderr)
+                return false
+            }
+        } catch {
+            fputs("FAIL: IS-02 conflict verification threw: \(error)\n", stderr)
+            return false
+        }
+
+        // 3. IS-03: Saving recording to read-only directory or failing stage copy MUST preserve source AND existing destination
+        let sourceMP4 = subDir.appendingPathComponent("precious-source.mp4")
+        let sourceData = Data("VALID_RECORDED_MP4_STREAM_PAYLOAD_987654321".utf8)
+        let existingDest = subDir.appendingPathComponent("existing-target.mp4")
+        let existingData = Data("PREVIOUS_USER_VIDEO_MUST_SURVIVE".utf8)
+        do {
+            try sourceData.write(to: sourceMP4, options: .atomic)
+            try existingData.write(to: existingDest, options: .atomic)
+
+            // 3a) Read-only directory save failure preserves sourceMP4
+            let roDir = subDir.appendingPathComponent("readonly-dest", isDirectory: true)
+            try fm.createDirectory(at: roDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+            defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
+            let roTarget = roDir.appendingPathComponent("out.mp4")
+            var roThrew = false
+            do {
+                try OutputService.persistRecordingAtomically(from: sourceMP4, to: roTarget)
+            } catch {
+                roThrew = true
+            }
+            if geteuid() != 0 {
+                guard roThrew else {
+                    fputs("FAIL: IS-03 expected read-only directory write to throw\n", stderr)
+                    return false
+                }
+            }
+            guard fm.fileExists(atPath: sourceMP4.path), (try Data(contentsOf: sourceMP4)) == sourceData else {
+                fputs("FAIL: IS-03 source recording lost after read-only directory error\n", stderr)
+                return false
+            }
+
+            // 3b) Copy/move failure when replacing existing target preserves BOTH existing target and new source!
+            var stageThrew = false
+            do {
+                try OutputService.persistRecordingAtomically(from: sourceMP4, to: existingDest) { _, _ in
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC), userInfo: nil)
+                }
+            } catch {
+                stageThrew = true
+            }
+            guard stageThrew,
+                  fm.fileExists(atPath: sourceMP4.path),
+                  (try Data(contentsOf: sourceMP4)) == sourceData,
+                  fm.fileExists(atPath: existingDest.path),
+                  (try Data(contentsOf: existingDest)) == existingData else {
+                fputs("FAIL: IS-03 failed target replacement did not preserve both source and existing target\n", stderr)
+                return false
+            }
+        } catch {
+            fputs("FAIL: IS-03 recording persistence recovery check threw: \(error)\n", stderr)
+            return false
+        }
+
+        // 4. IS-22: OTA state machine recovery when quit is cancelled during recording or swap script exits non-zero
+        let otaStateOK = MainActor.assumeIsolated { () -> Bool in
+            guard let dummyZip = URL(string: "https://github.com/zzusec/isnip/releases/download/v9.9.9/isnip-macos-arm64-v9.9.9.zip"),
+                  let dummySha = URL(string: "https://github.com/zzusec/isnip/releases/download/v9.9.9/isnip-macos-arm64-v9.9.9.zip.sha256"),
+                  let dummyHtml = URL(string: "https://github.com/zzusec/isnip/releases/tag/v9.9.9") else {
+                return false
+            }
+            let rel = UpdateReleaseInfo(
+                version: "9.9.9",
+                htmlURL: dummyHtml,
+                downloadURL: dummyZip,
+                zipURL: dummyZip,
+                zipSHA256URL: dummySha,
+                body: "Test release"
+            )
+            let mgr = OTAUpdateManager()
+            mgr.confirmReadyToInstallHandler = { false } // Simulate user cancelling quit to protect active recording
+            mgr.startOTAInstall(for: rel)
+            if mgr.phase.isInstalling || mgr.phase.isBusy {
+                fputs("FAIL: IS-22 OTA entered busy/installing despite cancelled recording confirmation\n", stderr)
+                return false
+            }
+            return true
+        }
+        return otaStateOK
+    }
+
     static func runHeadlessRecordingPipelineChecks(in tempDir: URL) -> Bool {
         func runAsync<T>(_ block: @escaping () async throws -> T) -> Result<T, Error> {
             var outcome: Result<T, Error>?
@@ -747,7 +977,114 @@ public enum SmokeTestRunner {
             return false
         }
         try? FileManager.default.removeItem(at: gifInfo.outcome.temporaryFileURL)
-        return true
+
+        // 4. IS-01: Frame-by-frame paused-frame exclusion check (stop-while-paused, pause+resume, multi-pause)
+        for mode in ["stop-while-paused", "pause-resume", "multi-pause"] {
+            let pauseMP4 = tempDir.appendingPathComponent("smoke-is01-\(mode).mp4")
+            let pauseCheck = runAsync { () -> (totalFrames: Int, redFrames: Int) in
+                let pipeline = try RecordingAssetWriterPipeline(
+                    tempVideoURL: pauseMP4,
+                    outputFormat: .mp4,
+                    pixelWidth: 128,
+                    pixelHeight: 96,
+                    fps: 30,
+                    quality: .high,
+                    backingScale: 1.0,
+                    audioMode: .none
+                )
+                guard let blue = makeSyntheticBGRAFrame(width: 128, height: 96, r: 0, g: 0, b: 255),
+                      let red = makeSyntheticBGRAFrame(width: 128, height: 96, r: 255, g: 0, b: 0) else {
+                    throw ScreenRecordingError.noFramesCaptured
+                }
+                func pts(_ s: Double) -> CMTime { CMTime(seconds: s, preferredTimescale: 60000) }
+
+                for i in 0..<6 {
+                    pipeline.appendVideoFrame(pixelBuffer: blue, hostPTS: pts(100.0 + Double(i) * 0.05))
+                }
+                try await Task.sleep(nanoseconds: 50_000_000)
+
+                pipeline.setPaused(true, atHostPTS: pts(100.30))
+                pipeline.appendVideoFrame(pixelBuffer: red, hostPTS: pts(101.20))
+                pipeline.appendVideoFrame(pixelBuffer: red, hostPTS: pts(102.50))
+                try await Task.sleep(nanoseconds: 50_000_000)
+
+                let stopSec: Double
+                if mode == "stop-while-paused" {
+                    stopSec = 104.30
+                } else if mode == "pause-resume" {
+                    pipeline.setPaused(false, atHostPTS: pts(104.30))
+                    // Late pre-resume red frame must also be rejected!
+                    pipeline.appendVideoFrame(pixelBuffer: red, hostPTS: pts(104.28))
+                    for i in 0..<6 {
+                        pipeline.appendVideoFrame(pixelBuffer: blue, hostPTS: pts(104.35 + Double(i) * 0.05))
+                    }
+                    stopSec = 104.65
+                } else {
+                    pipeline.setPaused(false, atHostPTS: pts(102.80))
+                    for i in 0..<4 {
+                        pipeline.appendVideoFrame(pixelBuffer: blue, hostPTS: pts(102.85 + Double(i) * 0.05))
+                    }
+                    try await Task.sleep(nanoseconds: 40_000_000)
+                    pipeline.setPaused(true, atHostPTS: pts(103.10))
+                    pipeline.appendVideoFrame(pixelBuffer: red, hostPTS: pts(104.00))
+                    try await Task.sleep(nanoseconds: 40_000_000)
+                    pipeline.setPaused(false, atHostPTS: pts(105.10))
+                    for i in 0..<4 {
+                        pipeline.appendVideoFrame(pixelBuffer: blue, hostPTS: pts(105.15 + Double(i) * 0.05))
+                    }
+                    stopSec = 105.40
+                }
+
+                let out = try await pipeline.finalize(stopHostPTS: pts(stopSec))
+                defer { try? FileManager.default.removeItem(at: out.temporaryFileURL) }
+                return try await countRedCenterFrames(in: out.temporaryFileURL)
+            }
+
+            guard case .success(let stats) = pauseCheck, stats.totalFrames > 0, stats.redFrames == 0 else {
+                fputs("FAIL: IS-01 paused frame leaked in mode \(mode): \(pauseCheck)\n", stderr)
+                return false
+            }
+        }
+
+        // 5. IS-03: GIF conversion failure MUST preserve the already-recorded MP4 source file!
+        let gifFailMP4 = tempDir.appendingPathComponent("smoke-gif-fail-preserve.mp4")
+        let gifFailRes = runAsync { () -> Bool in
+            let pipeline = try RecordingAssetWriterPipeline(
+                tempVideoURL: gifFailMP4,
+                outputFormat: .gif,
+                pixelWidth: 160,
+                pixelHeight: 120,
+                fps: 15,
+                quality: .standard,
+                backingScale: 1.0,
+                audioMode: .none
+            )
+            for i in 0..<5 {
+                guard let pb = makeSyntheticBGRAFrame(width: 160, height: 120, r: 40, g: 160, b: 220) else { continue }
+                pipeline.appendVideoFrame(pixelBuffer: pb, hostPTS: CMTime(seconds: 50.0 + Double(i) * 0.08, preferredTimescale: 60000))
+            }
+            do {
+                _ = try await pipeline.finalize(
+                    stopHostPTS: CMTime(seconds: 50.50, preferredTimescale: 60000),
+                    gifConverter: { _, _, _, _, _ in
+                        throw ScreenRecordingError.gifConversionFailed("Injected GIF failure")
+                    }
+                )
+                return false
+            } catch let ScreenRecordingError.gifConversionFailedPreservingSource(_, preservedURL) {
+                let exists = FileManager.default.fileExists(atPath: preservedURL.path)
+                let asset = AVURLAsset(url: preservedURL)
+                let vTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+                try? FileManager.default.removeItem(at: preservedURL)
+                return exists && vTracks.count == 1
+            }
+        }
+        guard case .success(true) = gifFailRes else {
+            fputs("FAIL: IS-03 GIF conversion failure deleted or corrupted original MP4: \(gifFailRes)\n", stderr)
+            return false
+        }
+
+        return runAtomicOutputAndRecoveryChecks(in: tempDir)
     }
 
     @MainActor

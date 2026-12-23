@@ -54,6 +54,8 @@ public sealed class CaptureOverlayWindow : Window
     private int _windowDepthIndex;
     private WindowSnapCandidate? _hoveredWindow;
     private WindowSnapCandidate? _lockedWindow;
+    private PixelBufferRgba? _lockedWindowPixels;
+    private System.Windows.Media.Imaging.BitmapSource? _lockedWindowBitmap;
 
     private ASRect _selection;
     private bool _hasSelection;
@@ -343,7 +345,7 @@ public sealed class CaptureOverlayWindow : Window
         if (_config.IsToolbarSlotVisible("output.record"))
             panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Record, Strings.Tr("屏幕录像 · V", "Record · V"), CommitRecord, iconColor: theme.Danger));
         if (_config.IsToolbarSlotVisible("file.save"))
-            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Save, Strings.Tr("静默保存 · Ctrl+S", "Save · Ctrl+S"), () => CommitSave(false)));
+            panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Save, Strings.Tr("保存 · Ctrl+S（Shift 另存为）", "Save · Ctrl+S (Shift: Save As)"), () => CommitSave(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))));
         if (_config.IsToolbarSlotVisible("file.copy"))
             panel.Children.Add(MakeBarIcon(theme, MagpieIcons.Check, Strings.Tr("复制完成 · Enter", "Copy · Enter"), CommitCopy, iconColor: theme.Success, isConfirm: true));
 
@@ -677,23 +679,68 @@ public sealed class CaptureOverlayWindow : Window
         }
     }
 
+    private bool TryLockWindowCandidate(WindowSnapCandidate candidate, bool requireIndependentMode)
+    {
+        var winImg = ScreenCaptureService.CaptureWindowIndependent(candidate.WindowHandle);
+        if (winImg != null)
+        {
+            _lockedWindow = candidate;
+            _lockedWindowPixels = winImg;
+            _lockedWindowBitmap = ScreenCaptureService.ToBitmapSource(winImg);
+            var clampedX = Math.Clamp(candidate.Rect.X, 0, Math.Max(0, _snapshot.Width - winImg.Width));
+            var clampedY = Math.Clamp(candidate.Rect.Y, 0, Math.Max(0, _snapshot.Height - winImg.Height));
+            _selection = new ASRect(clampedX, clampedY, winImg.Width, winImg.Height);
+            return true;
+        }
+
+        if (!requireIndependentMode)
+        {
+            // Area-snap click (not explicit independent window mode): use already-visible desktop snapshot rect
+            _lockedWindow = null;
+            _lockedWindowPixels = null;
+            _lockedWindowBitmap = null;
+            _selection = candidate.Rect.Clamp(_snapshot.Width, _snapshot.Height);
+            return _selection.Width >= 4 && _selection.Height >= 4;
+        }
+
+        var choice = System.Windows.MessageBox.Show(
+            this,
+            Strings.Tr(
+                "无法无遮挡独立捕获该窗口（目标窗口可能已最小化、受系统保护或不支持后台绘制）。\n\n是否切换为普通桌面区域截图（可能包含上方遮挡窗口内容）？",
+                "Unable to capture this window independently without occlusion (it may be minimized, protected, or unsupported).\n\nSwitch to desktop region capture (which may include overlapping windows)?"),
+            Strings.Tr("独立窗口捕获失败", "Independent Window Capture Failed"),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+
+        if (choice == MessageBoxResult.Yes)
+        {
+            _lockedWindow = null;
+            _lockedWindowPixels = null;
+            _lockedWindowBitmap = null;
+            _windowMode = false;
+            _selection = candidate.Rect.Clamp(_snapshot.Width, _snapshot.Height);
+            return _selection.Width >= 4 && _selection.Height >= 4;
+        }
+
+        Activate();
+        Focus();
+        return false;
+    }
+
     private PixelBufferRgba BuildFinalImage()
     {
         CommitInlineText();
-        if (_lockedWindow != null)
+        if (_lockedWindowPixels != null)
         {
-            var winImg = ScreenCaptureService.CaptureWindowIndependent(_lockedWindow.WindowHandle);
-            if (winImg != null)
+            var offsetRect = new PixelRect(0, 0, _lockedWindowPixels.Width, _lockedWindowPixels.Height);
+            var shifted = _doc.Items.Select(i =>
             {
-                var offsetRect = new PixelRect(0, 0, winImg.Width, winImg.Height);
-                var shifted = _doc.Items.Select(i =>
-                {
-                    var c = i.Clone();
-                    c.Translate(-_selection.X, -_selection.Y);
-                    return c;
-                }).ToList();
-                return AnnotationRendererWpf.RenderFlattened(winImg, offsetRect, shifted);
-            }
+                var c = i.Clone();
+                c.Translate(-_selection.X, -_selection.Y);
+                return c;
+            }).ToList();
+            return AnnotationRendererWpf.RenderFlattened(_lockedWindowPixels, offsetRect, shifted);
         }
 
         var crop = new PixelRect(
@@ -722,11 +769,66 @@ public sealed class CaptureOverlayWindow : Window
     {
         if (!_hasSelection) return;
         var img = BuildFinalImage();
-        Close();
-        if (saveAs)
-            ClipboardAndFileService.SaveImageAsDialog(img, _config, "iSnip", msg => ToastNotificationWindow.Show(msg));
-        else
-            ClipboardAndFileService.SaveImageSilently(img, _config, "iSnip", msg => ToastNotificationWindow.Show(msg));
+
+        if (!saveAs)
+        {
+            var silentRes = ClipboardAndFileService.TrySaveImageSilently(
+                img, _config, "iSnip", msg => ToastNotificationWindow.Show(msg));
+            if (silentRes.IsSuccess)
+            {
+                Close();
+                return;
+            }
+
+            var askFallback = System.Windows.MessageBox.Show(
+                this,
+                Strings.Tr(
+                    $"无法写入默认保存目录：{silentRes.ErrorMessage}\n\n是否选择其他位置另存为？（点击「否」返回继续编辑标注）",
+                    $"Failed to save to default folder: {silentRes.ErrorMessage}\n\nChoose another folder via Save As? (Click No to return to editing)"),
+                Strings.Tr("保存失败", "Save Failed"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.Yes);
+            if (askFallback != MessageBoxResult.Yes)
+            {
+                Activate();
+                Focus();
+                return;
+            }
+        }
+
+        while (true)
+        {
+            var dlgRes = ClipboardAndFileService.TrySaveImageAsDialog(
+                img, _config, "iSnip", msg => ToastNotificationWindow.Show(msg), owner: this);
+            if (dlgRes.IsSuccess)
+            {
+                Close();
+                return;
+            }
+            if (dlgRes.Status == SaveOutcomeStatus.Cancelled)
+            {
+                Activate();
+                Focus();
+                return;
+            }
+
+            var retry = System.Windows.MessageBox.Show(
+                this,
+                Strings.Tr(
+                    $"保存失败：{dlgRes.ErrorMessage}\n\n是否重试另存到其他位置？（点击「否」保留当前选区与标注）",
+                    $"Failed to save: {dlgRes.ErrorMessage}\n\nChoose another location? (Click No to keep editing)"),
+                Strings.Tr("保存失败", "Save Failed"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.Yes);
+            if (retry != MessageBoxResult.Yes)
+            {
+                Activate();
+                Focus();
+                return;
+            }
+        }
     }
 
     private void CommitPin()
@@ -799,7 +901,7 @@ public sealed class CaptureOverlayWindow : Window
             {
                 var px = _snapshot.Pixels.GetPixel((int)_lastMousePt.X, (int)_lastMousePt.Y);
                 var val = shift ? px.RgbString : px.HexString;
-                System.Windows.Clipboard.SetText(val);
+                ClipboardAndFileService.CopyTextToClipboard(val);
                 ToastNotificationWindow.Show(Strings.Tr($"已复制色值 {val}", $"Copied color {val}"));
                 Close();
                 e.Handled = true;
@@ -835,14 +937,14 @@ public sealed class CaptureOverlayWindow : Window
                 case WpfKey.C:
                     var px = _snapshot.Pixels.GetPixel((int)_lastMousePt.X, (int)_lastMousePt.Y);
                     var val = shift ? px.RgbString : px.HexString;
-                    System.Windows.Clipboard.SetText(val);
+                    ClipboardAndFileService.CopyTextToClipboard(val);
                     ToastNotificationWindow.Show(Strings.Tr($"已复制色值 {val}", $"Copied color {val}"));
                     e.Handled = true;
                     return;
             }
         }
 
-        if (alt)
+        if (alt && _lockedWindowPixels == null)
         {
             var step = shift ? 5.0 : 1.0;
             if (e.Key == WpfKey.Right) _selection = _selection with { Width = _selection.Width + step };
@@ -863,7 +965,7 @@ public sealed class CaptureOverlayWindow : Window
 
     private ResizeHandle? HitTestResizeHandle(ASPoint physPt)
     {
-        if (!_hasSelection) return null;
+        if (!_hasSelection || _lockedWindowPixels != null) return null;
         var tol = 8.0 * _dpiScaleX;
         var pts = new (ResizeHandle H, ASPoint P)[]
         {
@@ -889,6 +991,8 @@ public sealed class CaptureOverlayWindow : Window
             {
                 _hasSelection = false;
                 _lockedWindow = null;
+                _lockedWindowPixels = null;
+                _lockedWindowBitmap = null;
                 _activeTool = null;
                 foreach (var b in _toolButtons) MagpieUiKit.RefreshIconButtonState(b);
                 _doc.Items.Clear();
@@ -919,12 +1023,13 @@ public sealed class CaptureOverlayWindow : Window
         {
             if (_windowMode && _hoveredWindow != null)
             {
-                _lockedWindow = _hoveredWindow;
-                _selection = _hoveredWindow.Rect;
-                _hasSelection = true;
-                HandleDirectModeAutoCommit();
-                PositionToolbars();
-                _canvas.InvalidateVisual();
+                if (TryLockWindowCandidate(_hoveredWindow, requireIndependentMode: true))
+                {
+                    _hasSelection = true;
+                    HandleDirectModeAutoCommit();
+                    PositionToolbars();
+                    _canvas.InvalidateVisual();
+                }
                 return;
             }
 
@@ -1006,7 +1111,7 @@ public sealed class CaptureOverlayWindow : Window
             return;
         }
 
-        if (_selection.Contains(pt))
+        if (_selection.Contains(pt) && _lockedWindowPixels == null)
         {
             _isMovingSelection = true;
             _dragOrigin = pt;
@@ -1132,8 +1237,11 @@ public sealed class CaptureOverlayWindow : Window
             _isDraggingSelection = false;
             if (_selection.Width < 4 && _selection.Height < 4 && _hoveredWindow != null)
             {
-                _selection = _hoveredWindow.Rect;
-                _lockedWindow = _hoveredWindow;
+                if (!TryLockWindowCandidate(_hoveredWindow, requireIndependentMode: _windowMode))
+                {
+                    _canvas.InvalidateVisual();
+                    return;
+                }
             }
             if (_selection.Width >= 4 && _selection.Height >= 4)
             {
@@ -1200,14 +1308,47 @@ public sealed class CaptureOverlayWindow : Window
                 if (_owner._hasSelection)
                 {
                     dc.PushClip(new RectangleGeometry(rDip));
-                    dc.PushTransform(new ScaleTransform(1.0 / _owner._dpiScaleX, 1.0 / _owner._dpiScaleY));
-                    var itemsToDraw = new List<AnnotationItem>(_owner._doc.Items);
-                    if (_owner._drawingItem != null) itemsToDraw.Add(_owner._drawingItem);
-                    AnnotationRendererWpf.DrawAnnotations(
-                        dc, itemsToDraw, _owner._snapshot.Pixels,
-                        new WpfRect(activeRect.Value.X, activeRect.Value.Y, activeRect.Value.Width, activeRect.Value.Height),
-                        _owner._doc.SelectedId);
-                    dc.Pop();
+                    if (_owner._lockedWindowBitmap != null && _owner._lockedWindowPixels != null)
+                    {
+                        // Render the exact immutable isolated window image captured at lock time (no occluded desktop bleed)
+                        dc.DrawRectangle(new SolidColorBrush(MediaColor.FromArgb(245, 24, 24, 28)), null, rDip);
+                        dc.DrawImage(_owner._lockedWindowBitmap, rDip);
+
+                        dc.PushTransform(new ScaleTransform(1.0 / _owner._dpiScaleX, 1.0 / _owner._dpiScaleY));
+                        dc.PushTransform(new TranslateTransform(_owner._selection.X, _owner._selection.Y));
+                        var shiftedItems = new List<AnnotationItem>(_owner._doc.Items.Count + 1);
+                        foreach (var a in _owner._doc.Items)
+                        {
+                            var c = a.Clone();
+                            c.Translate(-_owner._selection.X, -_owner._selection.Y);
+                            shiftedItems.Add(c);
+                        }
+                        if (_owner._drawingItem != null)
+                        {
+                            var c = _owner._drawingItem.Clone();
+                            c.Translate(-_owner._selection.X, -_owner._selection.Y);
+                            shiftedItems.Add(c);
+                        }
+                        AnnotationRendererWpf.DrawAnnotations(
+                            dc,
+                            shiftedItems,
+                            _owner._lockedWindowPixels,
+                            new WpfRect(0, 0, _owner._lockedWindowPixels.Width, _owner._lockedWindowPixels.Height),
+                            _owner._doc.SelectedId);
+                        dc.Pop();
+                        dc.Pop();
+                    }
+                    else
+                    {
+                        dc.PushTransform(new ScaleTransform(1.0 / _owner._dpiScaleX, 1.0 / _owner._dpiScaleY));
+                        var itemsToDraw = new List<AnnotationItem>(_owner._doc.Items);
+                        if (_owner._drawingItem != null) itemsToDraw.Add(_owner._drawingItem);
+                        AnnotationRendererWpf.DrawAnnotations(
+                            dc, itemsToDraw, _owner._snapshot.Pixels,
+                            new WpfRect(activeRect.Value.X, activeRect.Value.Y, activeRect.Value.Width, activeRect.Value.Height),
+                            _owner._doc.SelectedId);
+                        dc.Pop();
+                    }
                     dc.Pop();
                 }
 
@@ -1218,7 +1359,7 @@ public sealed class CaptureOverlayWindow : Window
                 dc.DrawRectangle(null, new MediaPen(new SolidColorBrush(MediaColor.FromArgb(140, 0, 0, 0)), 3.0), rDip);
                 dc.DrawRectangle(null, new MediaPen(new SolidColorBrush(borderColor), 1.6), rDip);
 
-                if (_owner._hasSelection)
+                if (_owner._hasSelection && _owner._lockedWindowPixels == null)
                 {
                     var handlePen = new MediaPen(new SolidColorBrush(borderColor), 1.4);
                     WpfPoint[] handles =

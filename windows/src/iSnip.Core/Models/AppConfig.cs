@@ -133,7 +133,7 @@ public enum AppThemeMode
 
 public sealed class AppConfig
 {
-    public const string CurrentVersion = "0.3.22";
+    public const string CurrentVersion = "0.3.23";
     public const string UpdateRepository = "zzusec/isnip";
 
     public AppLanguage Language { get; set; } = AppLanguage.System;
@@ -180,11 +180,15 @@ public sealed class AppConfig
     public bool ShowSelectionTranslateButton { get; set; } = false;
     public string TargetTranslateLanguage { get; set; } = "zh-CN";
     public TranslationProvider TranslationProvider { get; set; } = TranslationProvider.AutoFree;
+    public bool OnlineTranslationConsentGranted { get; set; } = false;
+    public bool AllowTranslationProviderFallback { get; set; } = false;
     public string LocalTranslateEndpoint { get; set; } = "http://127.0.0.1:11434/v1/chat/completions";
     public string LocalTranslateModel { get; set; } = "qwen2.5:3b";
 
     // Hotkeys
     public HotkeyConfig Hotkeys { get; set; } = new();
+
+    public bool ShouldDisplayToast(bool forceShow = false) => forceShow || ShowToastNotifications;
 
     public string ResolveSaveDirectory()
     {

@@ -2,19 +2,21 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
 using iSnip.App.Interop;
 using iSnip.App.Services;
 using iSnip.Core.Imaging;
 using iSnip.Core.L10n;
 using iSnip.Core.Models;
 using iSnip.Core.Ocr;
+using WpfBrushes = System.Windows.Media.Brushes;
 using WpfKey = System.Windows.Input.Key;
 using WpfOrientation = System.Windows.Controls.Orientation;
 
 namespace iSnip.App.Views;
 
 /// <summary>
-/// Magpie Dual-Pane Offline OCR, QR Code Link Opener & Translation Floating Window.
+/// Magpie Dual-Pane Offline OCR, QR Code Link Opener &amp; Consent-Gated Translation Floating Window.
 /// </summary>
 public sealed class OcrResultWindow : Window
 {
@@ -83,7 +85,7 @@ public sealed class OcrResultWindow : Window
         {
             if (!string.IsNullOrEmpty(_sourceBox.Text))
             {
-                System.Windows.Clipboard.SetText(_sourceBox.Text);
+                ClipboardAndFileService.CopyTextToClipboard(_sourceBox.Text);
                 ToastNotificationWindow.Show(Strings.Tr("已复制识别文字", "Copied OCR text"));
             }
         }, iconPath: MagpieIcons.Copy, height: 28);
@@ -120,7 +122,7 @@ public sealed class OcrResultWindow : Window
         {
             if (!string.IsNullOrEmpty(_translatedBox.Text))
             {
-                System.Windows.Clipboard.SetText(_translatedBox.Text);
+                ClipboardAndFileService.CopyTextToClipboard(_translatedBox.Text);
                 ToastNotificationWindow.Show(Strings.Tr("已复制译文", "Copied translation"));
             }
         }, iconPath: MagpieIcons.Copy, height: 28);
@@ -172,7 +174,7 @@ public sealed class OcrResultWindow : Window
             else if (ctrl && e.Key == WpfKey.Enter) { await RunTranslateAsync(); e.Handled = true; }
             else if (ctrl && shift && e.Key == WpfKey.C && !string.IsNullOrEmpty(_translatedBox.Text))
             {
-                System.Windows.Clipboard.SetText(_translatedBox.Text);
+                ClipboardAndFileService.CopyTextToClipboard(_translatedBox.Text);
                 ToastNotificationWindow.Show(Strings.Tr("已复制译文", "Copied translation"));
                 e.Handled = true;
             }
@@ -191,7 +193,7 @@ public sealed class OcrResultWindow : Window
     private static Border WrapTextCard(MagpieTheme theme, System.Windows.Controls.TextBox box)
     {
         box.BorderThickness = new Thickness(0);
-        box.Background = System.Windows.Media.Brushes.Transparent;
+        box.Background = WpfBrushes.Transparent;
         return new Border
         {
             Background = theme.CardBg,
@@ -253,6 +255,18 @@ public sealed class OcrResultWindow : Window
             Width = Math.Max(Width, 800);
         }
 
+        if (TranslationPrivacyPolicy.RequiresOnlineConsent(_config))
+        {
+            if (!PromptOnlineTranslationConsent())
+            {
+                _translatedBox.Text = Strings.Tr(
+                    "已取消在线翻译（未向任何外部服务发送文本）。可在「设置 → OCR 与翻译」中配置本地离线模型。",
+                    "Online translation cancelled (no text was sent externally). You can switch to a local offline model in Settings.");
+                _metaLabel.Text = Strings.Tr("未外发数据", "No external request sent");
+                return;
+            }
+        }
+
         _translatedBox.Text = Strings.Tr("翻译中…", "Translating...");
         try
         {
@@ -264,5 +278,141 @@ public sealed class OcrResultWindow : Window
         {
             _translatedBox.Text = ex.Message;
         }
+    }
+
+    private bool PromptOnlineTranslationConsent()
+    {
+        var theme = MagpieTheme.Current;
+        var approved = false;
+
+        var dlg = new Window
+        {
+            Owner = this,
+            Title = Strings.Tr("在线翻译数据流向说明", "Online Translation Data Disclosure"),
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            SizeToContent = SizeToContent.Height,
+            Width = 480,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = theme.CanvasBg,
+            Foreground = theme.InkPrimary,
+            Topmost = true
+        };
+        MagpieUiKit.ApplyCrispRenderingAndChrome(dlg, resizable: false);
+        dlg.Loaded += (_, _) =>
+        {
+            var hwnd = new WindowInteropHelper(dlg).Handle;
+            NativeMethods.ApplyWindows11WindowStyle(hwnd, theme.IsDark, rounded: true);
+        };
+
+        var primaryVendor = _config.TranslationProvider == TranslationProvider.GoogleFree
+            ? "Google Translate (translate.googleapis.com)"
+            : "Microsoft Translator (api-edge.cognitive.microsofttranslator.com)";
+
+        var bodyText = new TextBlock
+        {
+            Text = Strings.Tr(
+                $"• 文字识别（OCR）已在本机 100% 离线完成，图片不会上传。\n" +
+                $"• 若继续使用在线翻译，编辑框内的待译文本将通过 HTTPS POST 请求正文发送至 {primaryVendor}（不在 URL 参数中附带原文）。\n" +
+                $"• 您也可以选择切换为本地离线模型（Ollama / OpenAI 兼容接口：{ _config.LocalTranslateEndpoint }），全程不向外部云服务发送文本。",
+                $"• OCR ran 100% offline on your device; screenshots are never uploaded.\n" +
+                $"• Continuing with online translation sends the source text via HTTPS POST body to {primaryVendor} (never in URL query strings).\n" +
+                $"• Or switch to a local offline model ({_config.LocalTranslateEndpoint}) so no text leaves your machine."),
+            Foreground = theme.InkSecondary,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 12.5,
+            LineHeight = 20,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 8, 0, 14)
+        };
+
+        var allowSingleBtn = MagpieUiKit.CreateSolidButton(
+            theme,
+            Strings.Tr("仅允许当前服务商（不跨商回退）", "Allow Selected Vendor Only"),
+            () =>
+            {
+                _config.OnlineTranslationConsentGranted = true;
+                _config.AllowTranslationProviderFallback = false;
+                if (_config.TranslationProvider == TranslationProvider.AutoFree)
+                    _config.TranslationProvider = TranslationProvider.BingFree;
+                _config.Save();
+                approved = true;
+                dlg.Close();
+            },
+            height: 30);
+
+        var allowFallbackBtn = MagpieUiKit.CreateOutlineButton(
+            theme,
+            Strings.Tr("允许并启用备用回退 (Microsoft ↔ Google)", "Allow + Enable Fallback"),
+            () =>
+            {
+                _config.OnlineTranslationConsentGranted = true;
+                _config.AllowTranslationProviderFallback = true;
+                _config.Save();
+                approved = true;
+                dlg.Close();
+            },
+            height: 30);
+        allowFallbackBtn.Margin = new Thickness(0, 7, 0, 0);
+
+        var useLocalBtn = MagpieUiKit.CreateOutlineButton(
+            theme,
+            Strings.Tr("改用本地离线模型（不外发数据）", "Switch to Local Offline Model"),
+            () =>
+            {
+                _config.TranslationProvider = TranslationProvider.LocalOpenAICompatible;
+                _config.AllowTranslationProviderFallback = false;
+                _config.Save();
+                approved = true;
+                dlg.Close();
+            },
+            height: 30);
+        useLocalBtn.Margin = new Thickness(0, 7, 0, 0);
+
+        var cancelBtn = MagpieUiKit.CreateOutlineButton(
+            theme,
+            Strings.Tr("取消（不发送请求）", "Cancel (Send Nothing)"),
+            () =>
+            {
+                approved = false;
+                dlg.Close();
+            },
+            height: 28);
+        cancelBtn.Margin = new Thickness(0, 10, 0, 0);
+
+        var inner = new StackPanel { Margin = new Thickness(20, 18, 20, 18) };
+        inner.Children.Add(new TextBlock
+        {
+            Text = Strings.Tr("确认在线翻译数据接收方", "Confirm Translation Data Recipient"),
+            Foreground = theme.InkPrimary,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 15,
+            FontWeight = FontWeights.SemiBold
+        });
+        inner.Children.Add(bodyText);
+        inner.Children.Add(allowSingleBtn);
+        inner.Children.Add(allowFallbackBtn);
+        inner.Children.Add(useLocalBtn);
+        inner.Children.Add(cancelBtn);
+
+        dlg.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == WpfKey.Escape)
+            {
+                approved = false;
+                dlg.Close();
+                e.Handled = true;
+            }
+        };
+
+        dlg.Content = new Border
+        {
+            Background = theme.CardBg,
+            BorderBrush = theme.CardBorder,
+            BorderThickness = new Thickness(1),
+            Child = inner
+        };
+        dlg.ShowDialog();
+        return approved;
     }
 }

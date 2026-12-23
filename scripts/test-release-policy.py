@@ -73,6 +73,17 @@ def main() -> None:
                     f"Unbraced shell variable adjacent to UTF-8 char in {sh_file.name}:{lineno} ({m.group(0)!r}); use ${{var}}"
                 )
 
+    vendor_ps1 = ROOT / "windows" / "scripts" / "fetch-vendor-tools.ps1"
+    if vendor_ps1.is_file():
+        ps_text = vendor_ps1.read_text(encoding="utf-8")
+        if "releases/latest" in ps_text:
+            fail("fetch-vendor-tools.ps1 must not use floating releases/latest URLs")
+        sha_pins = re.findall(r"(?:ArchiveSha256|BinarySha256)\s*=\s*\"([0-9a-fA-F]{64})\"", ps_text)
+        if len(sha_pins) < 4:
+            fail(f"fetch-vendor-tools.ps1 must pin ArchiveSha256 + BinarySha256 for both tools (found {len(sha_pins)})")
+        if "Assert-Sha256Match" not in ps_text:
+            fail("fetch-vendor-tools.ps1 must verify SHA-256 digests before trusting cache or executing binaries")
+
     print(f"release-policy: ok (iSnip v{version}, build {build})")
 
 

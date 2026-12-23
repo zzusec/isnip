@@ -12,6 +12,7 @@ public enum ScreenRecordingError: LocalizedError, Sendable {
     case writerInitializationFailed(String)
     case noFramesCaptured
     case gifConversionFailed(String)
+    case gifConversionFailedPreservingSource(message: String, preservedMP4URL: URL)
 
     public var errorDescription: String? {
         switch self {
@@ -27,6 +28,11 @@ public enum ScreenRecordingError: LocalizedError, Sendable {
             return L10n.tr("未捕获到有效画面", "No video frames were captured")
         case .gifConversionFailed(let msg):
             return L10n.tr("生成 GIF 失败：\(msg)", "Failed to encode GIF: \(msg)")
+        case .gifConversionFailedPreservingSource(let msg, let url):
+            return L10n.tr(
+                "生成 GIF 失败（MP4 原片已保留于 \(url.lastPathComponent)）：\(msg)",
+                "Failed to encode GIF (original MP4 preserved at \(url.lastPathComponent)): \(msg)"
+            )
         }
     }
 }

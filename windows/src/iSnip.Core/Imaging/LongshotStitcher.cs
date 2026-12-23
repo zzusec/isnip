@@ -132,95 +132,194 @@ public sealed class LongshotStitcher
 {
     public const int MaxTotalHeight = 32_000;
 
+    private readonly object _sync = new();
     private readonly List<byte[]> _segments = [];
     private readonly List<int> _segmentHeights = [];
+    private readonly int _maxTotalHeight;
     private int _width;
     private int _totalHeight;
     private PixelBufferRgba? _lastFrame;
     private int _consecutiveStaticFrames;
+    private bool _reachedHeightLimit;
 
-    public int Width => _width;
-    public int TotalHeight => _totalHeight;
-    public int SegmentCount => _segments.Count;
-    public bool ReachedBottom => _consecutiveStaticFrames >= 3;
+    public LongshotStitcher(int maxTotalHeight = MaxTotalHeight)
+    {
+        _maxTotalHeight = Math.Clamp(maxTotalHeight, 64, MaxTotalHeight);
+    }
+
+    public int MaxHeightLimit => _maxTotalHeight;
+    public int Width { get { lock (_sync) return _width; } }
+    public int TotalHeight { get { lock (_sync) return _totalHeight; } }
+    public int SegmentCount { get { lock (_sync) return _segments.Count; } }
+    public bool ReachedBottom { get { lock (_sync) return _consecutiveStaticFrames >= 3; } }
+    public bool ReachedHeightLimit { get { lock (_sync) return _reachedHeightLimit; } }
 
     public static int DefaultHorizontalMargin(int width)
         => Math.Clamp(width / 20, 8, 48);
 
     public void Reset()
     {
-        _segments.Clear();
-        _segmentHeights.Clear();
-        _width = 0;
-        _totalHeight = 0;
-        _lastFrame = null;
-        _consecutiveStaticFrames = 0;
+        lock (_sync)
+        {
+            _segments.Clear();
+            _segmentHeights.Clear();
+            _width = 0;
+            _totalHeight = 0;
+            _lastFrame = null;
+            _consecutiveStaticFrames = 0;
+            _reachedHeightLimit = false;
+        }
     }
 
     public bool UndoLastSegment()
     {
-        if (_segments.Count <= 1) return false;
-        _totalHeight -= _segmentHeights[^1];
-        _segments.RemoveAt(_segments.Count - 1);
-        _segmentHeights.RemoveAt(_segmentHeights.Count - 1);
-        _consecutiveStaticFrames = 0;
-        return true;
+        lock (_sync)
+        {
+            if (_segments.Count <= 1) return false;
+            _totalHeight -= _segmentHeights[^1];
+            _segments.RemoveAt(_segments.Count - 1);
+            _segmentHeights.RemoveAt(_segmentHeights.Count - 1);
+            _consecutiveStaticFrames = 0;
+            _reachedHeightLimit = _totalHeight >= _maxTotalHeight;
+            return true;
+        }
     }
 
     /// <summary>
     /// Appends a new scrolled viewport frame and returns how many new pixel rows were stitched.
+    /// Transitions <see cref="ReachedHeightLimit"/> to <c>true</c> as soon as <see cref="MaxHeightLimit"/> is reached.
     /// </summary>
     public int AppendFrame(PixelBufferRgba frame)
     {
-        if (_lastFrame == null)
+        ArgumentNullException.ThrowIfNull(frame);
+
+        lock (_sync)
         {
-            _width = frame.Width;
-            _segments.Add((byte[])frame.Data.Clone());
-            _segmentHeights.Add(frame.Height);
-            _totalHeight = frame.Height;
-            _lastFrame = frame;
+            if (_lastFrame == null)
+            {
+                _width = frame.Width;
+                var initialRows = Math.Min(frame.Height, _maxTotalHeight);
+                var rowStride = _width * 4;
+                var initBytes = new byte[initialRows * rowStride];
+                Buffer.BlockCopy(frame.Data, 0, initBytes, 0, initBytes.Length);
+                _segments.Add(initBytes);
+                _segmentHeights.Add(initialRows);
+                _totalHeight = initialRows;
+                _lastFrame = frame;
+                _consecutiveStaticFrames = 0;
+                _reachedHeightLimit = _totalHeight >= _maxTotalHeight;
+                return initialRows;
+            }
+
+            if (frame.Width != _width)
+                return 0;
+
+            if (_totalHeight >= _maxTotalHeight)
+            {
+                _reachedHeightLimit = true;
+                return 0;
+            }
+
+            var prev = _lastFrame;
+            var match = MatchFrames(prev, frame);
+            if (!match.Confident || match.Offset <= 0)
+            {
+                if (match.Offset == 0 && match.Confident)
+                    _consecutiveStaticFrames++;
+                return 0;
+            }
+
             _consecutiveStaticFrames = 0;
-            return frame.Height;
+            var desiredRows = match.EndRow - match.StartRow;
+            var remainingCap = _maxTotalHeight - _totalHeight;
+            var rowsToAdd = Math.Min(desiredRows, remainingCap);
+            if (rowsToAdd <= 0)
+            {
+                _reachedHeightLimit = _totalHeight >= _maxTotalHeight;
+                return 0;
+            }
+
+            var rowBytes = _width * 4;
+            var segData = new byte[rowsToAdd * rowBytes];
+            Buffer.BlockCopy(frame.Data, match.StartRow * rowBytes, segData, 0, segData.Length);
+
+            _segments.Add(segData);
+            _segmentHeights.Add(rowsToAdd);
+            _totalHeight += rowsToAdd;
+            _lastFrame = frame;
+            if (_totalHeight >= _maxTotalHeight || desiredRows >= remainingCap)
+                _reachedHeightLimit = true;
+            return rowsToAdd;
         }
+    }
 
-        if (frame.Width != _width || _totalHeight >= MaxTotalHeight)
-            return 0;
-
-        var match = MatchFrames(_lastFrame, frame);
-        if (!match.Confident || match.Offset <= 0)
+    /// <summary>
+    /// Builds a lightweight downsampled thumbnail directly from stitched segments without allocating
+    /// a full 3840x32000 (~469 MiB) intermediate buffer on every scroll step.
+    /// </summary>
+    public PixelBufferRgba? BuildPreview(int maxWidth = 148, int maxHeight = 360)
+    {
+        lock (_sync)
         {
-            if (match.Offset == 0 && match.Confident)
-                _consecutiveStaticFrames++;
-            return 0;
+            if (_segments.Count == 0 || _width <= 0 || _totalHeight <= 0)
+                return null;
+
+            var capW = Math.Max(16, maxWidth);
+            var capH = Math.Max(16, maxHeight);
+            var scale = Math.Min(1.0, Math.Min((double)capW / _width, (double)capH / _totalHeight));
+            var outW = Math.Max(1, (int)Math.Round(_width * scale));
+            var outH = Math.Max(1, (int)Math.Round(_totalHeight * scale));
+            var preview = new byte[outW * outH * 4];
+
+            var segIndex = 0;
+            var segTopY = 0;
+            var srcRowStride = _width * 4;
+
+            for (var py = 0; py < outH; py++)
+            {
+                var srcY = Math.Min(_totalHeight - 1, (int)((py + 0.5) * _totalHeight / outH));
+                while (segIndex + 1 < _segments.Count && srcY >= segTopY + _segmentHeights[segIndex])
+                {
+                    segTopY += _segmentHeights[segIndex];
+                    segIndex++;
+                }
+
+                var localRow = Math.Clamp(srcY - segTopY, 0, _segmentHeights[segIndex] - 1);
+                var segBytes = _segments[segIndex];
+                var srcRowBase = localRow * srcRowStride;
+                var dstRowBase = py * outW * 4;
+
+                for (var px = 0; px < outW; px++)
+                {
+                    var srcX = Math.Min(_width - 1, (int)((px + 0.5) * _width / outW));
+                    var si = srcRowBase + srcX * 4;
+                    var di = dstRowBase + px * 4;
+                    preview[di] = segBytes[si];
+                    preview[di + 1] = segBytes[si + 1];
+                    preview[di + 2] = segBytes[si + 2];
+                    preview[di + 3] = segBytes[si + 3];
+                }
+            }
+
+            return new PixelBufferRgba(outW, outH, preview);
         }
-
-        _consecutiveStaticFrames = 0;
-        var rowsToAdd = Math.Min(match.EndRow - match.StartRow, MaxTotalHeight - _totalHeight);
-        if (rowsToAdd <= 0) return 0;
-
-        var rowBytes = _width * 4;
-        var segData = new byte[rowsToAdd * rowBytes];
-        Buffer.BlockCopy(frame.Data, match.StartRow * rowBytes, segData, 0, segData.Length);
-
-        _segments.Add(segData);
-        _segmentHeights.Add(rowsToAdd);
-        _totalHeight += rowsToAdd;
-        _lastFrame = frame;
-        return rowsToAdd;
     }
 
     public PixelBufferRgba? BuildResult()
     {
-        if (_segments.Count == 0 || _width <= 0 || _totalHeight <= 0) return null;
-        var rowBytes = _width * 4;
-        var combined = new byte[_totalHeight * rowBytes];
-        var dstOffset = 0;
-        foreach (var seg in _segments)
+        lock (_sync)
         {
-            Buffer.BlockCopy(seg, 0, combined, dstOffset, seg.Length);
-            dstOffset += seg.Length;
+            if (_segments.Count == 0 || _width <= 0 || _totalHeight <= 0) return null;
+            var rowBytes = _width * 4;
+            var combined = new byte[_totalHeight * rowBytes];
+            var dstOffset = 0;
+            foreach (var seg in _segments)
+            {
+                Buffer.BlockCopy(seg, 0, combined, dstOffset, seg.Length);
+                dstOffset += seg.Length;
+            }
+            return new PixelBufferRgba(_width, _totalHeight, combined);
         }
-        return new PixelBufferRgba(_width, _totalHeight, combined);
     }
 
     public static LongshotMatch MatchFrames(PixelBufferRgba prev, PixelBufferRgba next)

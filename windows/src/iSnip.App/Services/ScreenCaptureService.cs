@@ -53,11 +53,15 @@ public static class ScreenCaptureService
         return BitmapToPixelBuffer(bmp);
     }
 
+    public delegate bool PrintWindowInvoker(nint hwnd, nint hdc, uint flags);
+
     /// <summary>
     /// Independent occlusion-free window capture using PrintWindow(PW_RENDERFULLCONTENT)
     /// trimmed precisely to DWMWA_EXTENDED_FRAME_BOUNDS (no drop shadow margin, Windows 11 rounded corners preserved).
+    /// Returns <c>null</c> if PrintWindow fails — NEVER falls back to desktop CopyFromScreen so overlapping
+    /// windows can never leak into isolated window captures.
     /// </summary>
-    public static PixelBufferRgba? CaptureWindowIndependent(nint hwnd)
+    public static PixelBufferRgba? CaptureWindowIndependent(nint hwnd, PrintWindowInvoker? printWindowOverride = null)
     {
         if (hwnd == 0 || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
             return null;
@@ -74,6 +78,8 @@ public static class ScreenCaptureService
             out extRect,
             Marshal.SizeOf<NativeMethods.RECT>()) == 0;
 
+        var printFn = printWindowOverride ?? NativeMethods.PrintWindow;
+
         using var fullBmp = new Bitmap(winRect.Width, winRect.Height, DrawingPixelFormat.Format32bppArgb);
         bool ok;
         using (var g = Graphics.FromImage(fullBmp))
@@ -81,8 +87,8 @@ public static class ScreenCaptureService
             var hdc = g.GetHdc();
             try
             {
-                ok = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
-                if (!ok) ok = NativeMethods.PrintWindow(hwnd, hdc, 0);
+                ok = printFn(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
+                if (!ok) ok = printFn(hwnd, hdc, 0);
             }
             finally
             {
@@ -92,8 +98,7 @@ public static class ScreenCaptureService
 
         if (!ok)
         {
-            var r = hasExt ? extRect : winRect;
-            return CaptureRegionPixels(r.Left, r.Top, r.Width, r.Height);
+            return null;
         }
 
         var fullBuf = BitmapToPixelBuffer(fullBmp);

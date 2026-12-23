@@ -23,7 +23,9 @@ public partial class App : WpfApplication
     private GlobalHotkeyService? _hotkeys;
     private NotifyIcon? _trayIcon;
     private TrayMenuWindow? _trayMenu;
+    private SelectionTranslateMonitorService? _selectionMonitor;
     private CaptureOverlayWindow? _activeCapture;
+    private LongshotOverlayWindow? _activeLongshot;
     private RecordingOverlayWindow? _activeRecorder;
     private SettingsWindow? _settingsWindow;
 
@@ -98,6 +100,19 @@ public partial class App : WpfApplication
         _config = AppConfig.Load();
         Strings.Current = _config.Language;
         MagpieTheme.Mode = _config.ThemeMode;
+        ToastNotificationWindow.Configure(() => _config.ShowToastNotifications);
+
+        _selectionMonitor = new SelectionTranslateMonitorService
+        {
+            CanPresentPopup = () => _activeCapture == null && _activeLongshot == null && _activeRecorder == null
+        };
+        _selectionMonitor.TranslateRequested += selectedText =>
+        {
+            var win = new OcrResultWindow(_config, null, initialText: selectedText, autoTranslate: true);
+            win.Show();
+            win.Activate();
+        };
+        _selectionMonitor.SetEnabled(_config.ShowSelectionTranslateButton);
 
         _hotkeys = new GlobalHotkeyService();
         _hotkeys.HotkeyPressed += OnHotkeyPressed;
@@ -216,7 +231,7 @@ public partial class App : WpfApplication
                     StartLongshotFlow();
                     break;
                 case HotkeyAction.RecordCapture:
-                    if (_activeRecorder?.IsRecording == true)
+                    if (_activeRecorder != null && (_activeRecorder.IsRecording || _activeRecorder.IsCountingDown))
                         await _activeRecorder.StopIfRecordingAsync();
                     else
                         StartRecordingFlow();
@@ -247,6 +262,7 @@ public partial class App : WpfApplication
             _activeCapture.Activate();
             return;
         }
+        _selectionMonitor?.DismissPill();
 
         var snapshot = ScreenCaptureService.CaptureVirtualScreen();
         var windows = WindowEnumerator.EnumerateVisibleWindows(
@@ -270,12 +286,20 @@ public partial class App : WpfApplication
 
     private void LaunchLongshot(PixelRect screenRegion)
     {
+        if (_activeLongshot != null)
+        {
+            _activeLongshot.Activate();
+            return;
+        }
+        _selectionMonitor?.DismissPill();
         var win = new LongshotOverlayWindow(_config, screenRegion);
         win.Completed += stitched =>
         {
             ClipboardAndFileService.CopyImageWithSmartCompression(stitched, _config, m => ToastNotificationWindow.Show(m));
             OpenPinWindow(stitched);
         };
+        win.Closed += (_, _) => _activeLongshot = null;
+        _activeLongshot = win;
         win.Show();
     }
 
@@ -286,6 +310,7 @@ public partial class App : WpfApplication
             _activeRecorder.Activate();
             return;
         }
+        _selectionMonitor?.DismissPill();
         var (l, t, w, h) = ScreenCaptureService.GetVirtualScreenBounds();
         LaunchRecorder(new PixelRect(l, t, w, h), 0);
     }
@@ -297,6 +322,7 @@ public partial class App : WpfApplication
             _activeRecorder.Activate();
             return;
         }
+        _selectionMonitor?.DismissPill();
         var rec = new RecordingOverlayWindow(_config, screenRegion, targetHwnd);
         rec.TrayStatusChanged += status =>
         {
@@ -385,6 +411,8 @@ public partial class App : WpfApplication
         }
         _settingsWindow = new SettingsWindow(_config, () =>
         {
+            ToastNotificationWindow.Configure(() => _config.ShowToastNotifications);
+            _selectionMonitor?.SetEnabled(_config.ShowSelectionTranslateButton);
             _hotkeys?.ApplyConfig(_config.Hotkeys);
             RebuildTrayMenu();
         }, actionKey =>
@@ -404,10 +432,120 @@ public partial class App : WpfApplication
         _settingsWindow.Activate();
     }
 
-    private void QuitApp()
+    private bool _isQuitInProgress;
+
+    private async void QuitApp()
+    {
+        if (_isQuitInProgress) return;
+        _isQuitInProgress = true;
+
+        try
+        {
+            if (_activeRecorder != null)
+            {
+                if (_activeRecorder.IsCountingDown)
+                {
+                    _activeRecorder.CancelCountdownAndClose();
+                }
+                else if (_activeRecorder.IsRecording)
+                {
+                    var choice = System.Windows.MessageBox.Show(
+                        Strings.Tr(
+                            "当前正在屏幕录像。\n\n• 点击「是」：停止录制，等待封装保存完成后退出\n• 点击「否」：放弃并删除未保存录像后退出\n• 点击「取消」：取消退出并继续录屏",
+                            "Screen recording is currently in progress.\n\n• Yes: Stop recording, finish saving, and quit\n• No: Discard unsaved recording and quit\n• Cancel: Keep recording"),
+                        Strings.Tr("退出 iSnip", "Quit iSnip"),
+                        MessageBoxButton.YesNoCancel,
+                        MessageBoxImage.Warning,
+                        MessageBoxResult.Cancel);
+
+                    if (choice == MessageBoxResult.Cancel)
+                        return;
+
+                    if (choice == MessageBoxResult.No)
+                    {
+                        var confirmDiscard = System.Windows.MessageBox.Show(
+                            Strings.Tr("确认放弃当前未保存的录像并立即退出？", "Confirm discarding the unsaved recording and quitting?"),
+                            Strings.Tr("确认放弃录像", "Confirm Discard"),
+                            MessageBoxButton.OKCancel,
+                            MessageBoxImage.Warning,
+                            MessageBoxResult.Cancel);
+                        if (confirmDiscard != MessageBoxResult.OK)
+                            return;
+                        await _activeRecorder.DiscardAndCloseAsync();
+                    }
+                    else
+                    {
+                        var savedOk = await _activeRecorder.StopAndSaveForExitAsync();
+                        if (!savedOk)
+                        {
+                            var quitAnyway = System.Windows.MessageBox.Show(
+                                Strings.Tr("录像未能成功保存。是否仍要退出 iSnip？", "Recording failed to save. Quit iSnip anyway?"),
+                                Strings.Tr("退出确认", "Quit Confirmation"),
+                                MessageBoxButton.YesNo,
+                                MessageBoxImage.Warning,
+                                MessageBoxResult.No);
+                            if (quitAnyway != MessageBoxResult.Yes)
+                                return;
+                        }
+                    }
+                }
+                else if (_activeRecorder.IsFinalizing)
+                {
+                    var choice = System.Windows.MessageBox.Show(
+                        Strings.Tr(
+                            "正在封装并保存屏幕录像。\n\n• 点击「是」：等待封装完成后自动退出\n• 点击「否」：放弃未完成文件并立即退出\n• 点击「取消」：暂不退出",
+                            "A screen recording is currently being finalized.\n\n• Yes: Wait until saving finishes and quit\n• No: Discard incomplete file and quit\n• Cancel: Stay open"),
+                        Strings.Tr("正在封装录像", "Finalizing Recording"),
+                        MessageBoxButton.YesNoCancel,
+                        MessageBoxImage.Warning,
+                        MessageBoxResult.Yes);
+
+                    if (choice == MessageBoxResult.Cancel)
+                        return;
+
+                    if (choice == MessageBoxResult.No)
+                    {
+                        var confirmDiscard = System.Windows.MessageBox.Show(
+                            Strings.Tr("确认中断封装并删除未完成的录像文件？", "Abort finalization and delete the incomplete file?"),
+                            Strings.Tr("确认放弃", "Confirm Discard"),
+                            MessageBoxButton.OKCancel,
+                            MessageBoxImage.Warning,
+                            MessageBoxResult.Cancel);
+                        if (confirmDiscard != MessageBoxResult.OK)
+                            return;
+                        await _activeRecorder.DiscardAndCloseAsync();
+                    }
+                    else
+                    {
+                        var savedOk = await _activeRecorder.WaitForActiveFinalizationAsync();
+                        if (!savedOk)
+                        {
+                            var quitAnyway = System.Windows.MessageBox.Show(
+                                Strings.Tr("录像封装失败。是否仍要退出 iSnip？", "Recording finalization failed. Quit iSnip anyway?"),
+                                Strings.Tr("退出确认", "Quit Confirmation"),
+                                MessageBoxButton.YesNo,
+                                MessageBoxImage.Warning,
+                                MessageBoxResult.No);
+                            if (quitAnyway != MessageBoxResult.Yes)
+                                return;
+                        }
+                    }
+                }
+            }
+
+            DisposeAppServicesAndShutdown();
+        }
+        finally
+        {
+            _isQuitInProgress = false;
+        }
+    }
+
+    private void DisposeAppServicesAndShutdown()
     {
         _signalCts?.Cancel();
         _showSettingsSignal?.Dispose();
+        _selectionMonitor?.Dispose();
         _hotkeys?.Dispose();
         if (_trayIcon != null)
         {

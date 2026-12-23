@@ -69,12 +69,13 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
     private var isPaused: Bool = false
     private var pauseBeganHostPTS: CMTime = .invalid
     private var lastResumeHostPTS: CMTime = .invalid
+    private var completedPauseRanges: [(start: CMTime, end: CMTime)] = []
     private var accumulatedPauseOffset: CMTime = .zero
     private var lastVideoPTS: CMTime = .invalid
     private var nextMinAudioPTS: CMTime = .invalid
     private var lastMicSampleHostSeconds: Double?
-    private var lastPixelBuffer: CVPixelBuffer?
-    private var hasUnwrittenPausedFrame: Bool = false
+    private var lastSafePixelBuffer: CVPixelBuffer?
+    private var hasPendingActiveFrame: Bool = false
     private var appendedVideoFrameCount: Int = 0
     private var isFinalized: Bool = false
 
@@ -213,6 +214,25 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
         }
     }
 
+    private func isHostPTSWithinPausedWindow(_ hostPTS: CMTime) -> Bool {
+        guard hostPTS.isValid else { return true }
+        if isPaused {
+            return true
+        }
+        if pauseBeganHostPTS.isValid && CMTimeCompare(hostPTS, pauseBeganHostPTS) >= 0 {
+            return true
+        }
+        if lastResumeHostPTS.isValid && CMTimeCompare(hostPTS, lastResumeHostPTS) < 0 {
+            return true
+        }
+        for range in completedPauseRanges {
+            if CMTimeCompare(hostPTS, range.start) >= 0 && CMTimeCompare(hostPTS, range.end) < 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     public func setPaused(_ paused: Bool, atHostPTS hostPTS: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) {
         writerQueue.async { [weak self] in
             guard let self, !self.isFinalized else { return }
@@ -220,6 +240,7 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                 guard !self.isPaused else { return }
                 self.isPaused = true
                 self.pauseBeganHostPTS = hostPTS
+                self.hasPendingActiveFrame = false
             } else {
                 guard self.isPaused else { return }
                 self.isPaused = false
@@ -227,54 +248,25 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     let delta = CMTimeSubtract(hostPTS, self.pauseBeganHostPTS)
                     if CMTimeGetSeconds(delta) > 0 {
                         self.accumulatedPauseOffset = CMTimeAdd(self.accumulatedPauseOffset, delta)
+                        self.completedPauseRanges.append((start: self.pauseBeganHostPTS, end: hostPTS))
                     }
                 }
                 self.pauseBeganHostPTS = .invalid
                 if hostPTS.isValid {
                     self.lastResumeHostPTS = hostPTS
                 }
+                self.hasPendingActiveFrame = false
                 self.ringMixer.reset()
-
-                if self.hasUnwrittenPausedFrame,
-                   self.sessionStarted,
-                   self.assetWriter.status == .writing,
-                   let pb = self.lastPixelBuffer,
-                   hostPTS.isValid {
-                    let minStep = CMTime(value: 1, timescale: CMTimeScale(max(120, self.fps * 4)))
-                    var targetPTS = CMTimeSubtract(hostPTS, self.accumulatedPauseOffset)
-                    if self.lastVideoPTS.isValid && CMTimeCompare(targetPTS, CMTimeAdd(self.lastVideoPTS, minStep)) < 0 {
-                        targetPTS = CMTimeAdd(self.lastVideoPTS, minStep)
-                    }
-                    if targetPTS.timescale != 60000 {
-                        targetPTS = CMTimeConvertScale(targetPTS, timescale: 60000, method: .default)
-                    }
-                    if !self.lastVideoPTS.isValid || CMTimeCompare(targetPTS, self.lastVideoPTS) > 0 {
-                        if self.videoInput.isReadyForMoreMediaData,
-                           self.pixelBufferAdaptor.append(pb, withPresentationTime: targetPTS) {
-                            self.lastVideoPTS = targetPTS
-                            self.appendedVideoFrameCount += 1
-                            self.hasUnwrittenPausedFrame = false
-                        }
-                    }
-                }
             }
         }
     }
 
     /// Appends a live video `CVPixelBuffer` at `hostPTS` (or refreshes heartbeat when `pixelBuffer == nil` on `.idle`).
+    /// Strictly discards any pixel buffer captured while paused or prior to the latest resume timestamp.
     public func appendVideoFrame(pixelBuffer: CVPixelBuffer?, hostPTS: CMTime) {
         writerQueue.async { [weak self] in
             guard let self, !self.isFinalized, hostPTS.isValid else { return }
-            if self.isPaused {
-                if let pb = pixelBuffer {
-                    if !self.pauseBeganHostPTS.isValid || CMTimeCompare(hostPTS, self.pauseBeganHostPTS) >= 0 {
-                        self.lastPixelBuffer = pb
-                        self.hasUnwrittenPausedFrame = true
-                    }
-                }
-                return
-            }
-            if self.lastResumeHostPTS.isValid && CMTimeCompare(hostPTS, self.lastResumeHostPTS) < 0 {
+            if self.isHostPTSWithinPausedWindow(hostPTS) {
                 return
             }
             guard self.assetWriter.status == .writing else { return }
@@ -290,42 +282,42 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                 let minStep = CMTime(value: 1, timescale: CMTimeScale(max(120, self.fps * 4)))
                 var targetPTS = adjustedPTS
                 if self.lastVideoPTS.isValid && CMTimeCompare(targetPTS, CMTimeAdd(self.lastVideoPTS, minStep)) < 0 {
-                    self.lastPixelBuffer = pb
-                    self.hasUnwrittenPausedFrame = true
+                    self.lastSafePixelBuffer = pb
+                    self.hasPendingActiveFrame = true
                     return
                 }
                 if targetPTS.timescale != 60000 {
                     targetPTS = CMTimeConvertScale(targetPTS, timescale: 60000, method: .default)
                 }
                 if self.lastVideoPTS.isValid && CMTimeCompare(targetPTS, self.lastVideoPTS) <= 0 {
-                    self.lastPixelBuffer = pb
-                    self.hasUnwrittenPausedFrame = true
+                    self.lastSafePixelBuffer = pb
+                    self.hasPendingActiveFrame = true
                     return
                 }
-                self.lastPixelBuffer = pb
+                self.lastSafePixelBuffer = pb
                 if self.videoInput.isReadyForMoreMediaData {
                     if self.pixelBufferAdaptor.append(pb, withPresentationTime: targetPTS) {
                         self.lastVideoPTS = targetPTS
                         self.appendedVideoFrameCount += 1
-                        self.hasUnwrittenPausedFrame = false
+                        self.hasPendingActiveFrame = false
                     } else {
-                        self.hasUnwrittenPausedFrame = true
+                        self.hasPendingActiveFrame = true
                     }
                 } else {
-                    self.hasUnwrittenPausedFrame = true
+                    self.hasPendingActiveFrame = true
                 }
             } else if self.sessionStarted,
-                      let lastPB = self.lastPixelBuffer,
+                      let lastPB = self.lastSafePixelBuffer,
                       self.lastVideoPTS.isValid {
-                // Static screen `.idle` tick: flush unwritten frame immediately or emit periodic >=0.5s heartbeat
+                // Static screen `.idle` tick: flush unwritten active frame immediately or emit periodic >=0.5s heartbeat
                 let elapsed = CMTimeGetSeconds(CMTimeSubtract(adjustedPTS, self.lastVideoPTS))
-                if (self.hasUnwrittenPausedFrame || elapsed >= 0.5) && self.videoInput.isReadyForMoreMediaData {
+                if (self.hasPendingActiveFrame || elapsed >= 0.5) && self.videoInput.isReadyForMoreMediaData {
                     let targetPTS = CMTimeConvertScale(adjustedPTS, timescale: 60000, method: .default)
                     if CMTimeCompare(targetPTS, self.lastVideoPTS) > 0,
                        self.pixelBufferAdaptor.append(lastPB, withPresentationTime: targetPTS) {
                         self.lastVideoPTS = targetPTS
                         self.appendedVideoFrameCount += 1
-                        self.hasUnwrittenPausedFrame = false
+                        self.hasPendingActiveFrame = false
                     }
                 }
             }
@@ -522,7 +514,18 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
         }
     }
 
-    public func finalize(stopHostPTS: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) async throws -> ScreenRecordingOutcome {
+    public typealias GIFConverter = @Sendable (
+        _ mp4URL: URL,
+        _ gifURL: URL,
+        _ backingScale: Double,
+        _ maxLongEdge: Int,
+        _ targetFPS: Double
+    ) async throws -> Void
+
+    public func finalize(
+        stopHostPTS: CMTime = CMClockGetTime(CMClockGetHostTimeClock()),
+        gifConverter: GIFConverter? = nil
+    ) async throws -> ScreenRecordingOutcome {
         let writerResult: Result<(duration: Double, hadAudio: Bool), Error> = await withCheckedContinuation { cont in
             writerQueue.async { [weak self] in
                 guard let self else {
@@ -540,9 +543,11 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     let delta = CMTimeSubtract(stopHostPTS, self.pauseBeganHostPTS)
                     if CMTimeGetSeconds(delta) > 0 {
                         self.accumulatedPauseOffset = CMTimeAdd(self.accumulatedPauseOffset, delta)
+                        self.completedPauseRanges.append((start: self.pauseBeganHostPTS, end: stopHostPTS))
                     }
                     self.isPaused = false
                 }
+                self.hasPendingActiveFrame = false
 
                 guard self.sessionStarted, self.appendedVideoFrameCount > 0, self.assetWriter.status == .writing else {
                     self.assetWriter.cancelWriting()
@@ -551,27 +556,24 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     return
                 }
 
-                // Append final static tail frame so video duration accurately reflects wall-clock recording time
-                if let lastPB = self.lastPixelBuffer, self.lastVideoPTS.isValid, stopHostPTS.isValid {
+                // Append final static tail frame using ONLY the pre-pause / active-session safe frame
+                if let lastPB = self.lastSafePixelBuffer, self.lastVideoPTS.isValid, stopHostPTS.isValid {
                     var finalPTS = CMTimeConvertScale(
                         CMTimeSubtract(stopHostPTS, self.accumulatedPauseOffset),
                         timescale: 60000,
                         method: .default
                     )
                     let minFrameStep = CMTime(value: CMTimeValue(60000 / max(1, self.fps)), timescale: 60000)
-                    if (self.appendedVideoFrameCount == 1 || self.hasUnwrittenPausedFrame)
+                    if self.appendedVideoFrameCount == 1
                         && CMTimeCompare(finalPTS, CMTimeAdd(self.lastVideoPTS, minFrameStep)) < 0 {
                         finalPTS = CMTimeAdd(self.lastVideoPTS, minFrameStep)
                     }
-                    let minTailDelta = self.hasUnwrittenPausedFrame
-                        ? CMTime(value: 1, timescale: 60000)
-                        : CMTime(value: 1500, timescale: 60000)
+                    let minTailDelta = CMTime(value: 1500, timescale: 60000)
                     if CMTimeCompare(finalPTS, CMTimeAdd(self.lastVideoPTS, minTailDelta)) >= 0,
                        self.videoInput.isReadyForMoreMediaData {
                         if self.pixelBufferAdaptor.append(lastPB, withPresentationTime: finalPTS) {
                             self.lastVideoPTS = finalPTS
                             self.appendedVideoFrameCount += 1
-                            self.hasUnwrittenPausedFrame = false
                         }
                     }
                 }
@@ -581,7 +583,7 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     CMTimeGetSeconds(CMTimeSubtract(self.lastVideoPTS, self.sessionStartPTS))
                 )
                 let hadAudio = (self.audioInput != nil)
-                self.lastPixelBuffer = nil
+                self.lastSafePixelBuffer = nil
                 self.ringMixer.reset()
                 self.videoInput.markAsFinished()
                 self.audioInput?.markAsFinished()
@@ -601,22 +603,38 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
         let (duration, hadAudio) = try writerResult.get()
         if outputFormat == .gif {
             let gifURL = tempVideoURL.deletingPathExtension().appendingPathExtension("gif")
-            defer { try? FileManager.default.removeItem(at: tempVideoURL) }
-            try await AnimatedGIFEncoder.convertMP4ToGIF(
-                mp4URL: tempVideoURL,
-                to: gifURL,
-                backingScale: backingScale,
-                maxLongEdge: 1280,
-                targetFPS: 14.0
-            )
-            return ScreenRecordingOutcome(
-                temporaryFileURL: gifURL,
-                format: .gif,
-                pixelWidth: pixelWidth,
-                pixelHeight: pixelHeight,
-                durationSeconds: duration,
-                hadAudioTrack: false
-            )
+            let convert = gifConverter ?? { mp4, gif, scale, maxEdge, fps in
+                try await AnimatedGIFEncoder.convertMP4ToGIF(
+                    mp4URL: mp4,
+                    to: gif,
+                    backingScale: scale,
+                    maxLongEdge: maxEdge,
+                    targetFPS: fps
+                )
+            }
+            do {
+                try await convert(tempVideoURL, gifURL, backingScale, 1280, 14.0)
+                let attrs = try? FileManager.default.attributesOfItem(atPath: gifURL.path)
+                let gifSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                guard gifSize > 0 else {
+                    throw ScreenRecordingError.gifConversionFailed("Empty GIF output")
+                }
+                try? FileManager.default.removeItem(at: tempVideoURL)
+                return ScreenRecordingOutcome(
+                    temporaryFileURL: gifURL,
+                    format: .gif,
+                    pixelWidth: pixelWidth,
+                    pixelHeight: pixelHeight,
+                    durationSeconds: duration,
+                    hadAudioTrack: false
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: gifURL)
+                throw ScreenRecordingError.gifConversionFailedPreservingSource(
+                    message: error.localizedDescription,
+                    preservedMP4URL: tempVideoURL
+                )
+            }
         }
 
         return ScreenRecordingOutcome(
@@ -637,7 +655,8 @@ public final class RecordingAssetWriterPipeline: @unchecked Sendable {
                     return
                 }
                 self.isFinalized = true
-                self.lastPixelBuffer = nil
+                self.lastSafePixelBuffer = nil
+                self.hasPendingActiveFrame = false
                 self.ringMixer.reset()
                 if self.assetWriter.status == .writing {
                     self.assetWriter.cancelWriting()

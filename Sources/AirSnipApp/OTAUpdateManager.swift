@@ -222,8 +222,11 @@ public final class OTAUpdateManager: ObservableObject {
     private var autoPromptedVersions: Set<String> = []
     private var activeTask: Task<Void, Never>?
     private var activeDownloadClient: OTADownloadClient?
+    private var activeSwapProcess: Process?
+    private var activeStageRootURL: URL?
     private var updateWindow: NSWindow?
     private var windowCloseObserver: NSObjectProtocol?
+    public var confirmReadyToInstallHandler: (@MainActor () -> Bool)?
 
     private static let initialCheckDelaySeconds: UInt64 = 3
     private static let periodicCheckIntervalSeconds: TimeInterval = 12 * 60 * 60
@@ -402,6 +405,11 @@ public final class OTAUpdateManager: ObservableObject {
             openManualDownload(for: release)
             return
         }
+        let readyBeforeDownload = confirmReadyToInstallHandler?() ?? appController?.confirmReadyForOTAInstall() ?? true
+        guard readyBeforeDownload else {
+            phase = .ready(release)
+            return
+        }
 
         installGeneration &+= 1
         let myGen = installGeneration
@@ -473,16 +481,39 @@ public final class OTAUpdateManager: ObservableObject {
                     return
                 }
 
-                // 4) Launch detached atomic swap script and gracefully terminate current process
+                // 4) Re-confirm no protected recording started during download/verify before launching swap script
+                let readyBeforeSwap = self.confirmReadyToInstallHandler?() ?? self.appController?.confirmReadyForOTAInstall() ?? true
+                guard readyBeforeSwap else {
+                    try? FileManager.default.removeItem(at: stageRoot)
+                    if self.installGeneration == myGen {
+                        self.phase = .ready(release)
+                    }
+                    return
+                }
+
+                // 5) Launch monitored detached atomic swap script and gracefully terminate current process
                 self.phase = .installing(release: release)
+                self.activeStageRootURL = stageRoot
                 OCRWorkerClient.shared.terminateWorkerIfRunning()
-                try Self.launchAtomicSwapScript(
+                let proc = try Self.launchAtomicSwapScript(
                     oldPID: ProcessInfo.processInfo.processIdentifier,
                     targetAppURL: targetAppURL,
                     stagedAppURL: stagedAppURL,
                     stageRoot: stageRoot,
-                    relaunch: true
+                    relaunch: true,
+                    onUnexpectedExitWhileAlive: { [weak self] exitCode in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.handleSwapScriptExitedWhileAppAlive(
+                                generation: myGen,
+                                release: release,
+                                stageRoot: stageRoot,
+                                exitCode: exitCode
+                            )
+                        }
+                    }
                 )
+                self.activeSwapProcess = proc
 
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     NSApp.terminate(nil)
@@ -503,6 +534,61 @@ public final class OTAUpdateManager: ObservableObject {
                     self.phase = .failed(release: release, message: error.localizedDescription)
                 }
             }
+        }
+    }
+
+    public func handleTerminationCancelled() {
+        guard case .installing(let release) = phase else { return }
+        installGeneration &+= 1
+        if let proc = activeSwapProcess {
+            activeSwapProcess = nil
+            if proc.isRunning {
+                proc.terminate()
+            }
+        }
+        if let stageRoot = activeStageRootURL {
+            activeStageRootURL = nil
+            try? FileManager.default.removeItem(at: stageRoot)
+        }
+        phase = .failed(
+            release: release,
+            message: L10n.tr(
+                "已取消退出，本次更新尚未安装；结束后可点击「立即更新」重试。",
+                "Quit was cancelled; update was not installed. Click Update Now to retry when ready.",
+                in: appLanguage
+            )
+        )
+    }
+
+    func handleSwapScriptExitedWhileAppAlive(
+        generation: UInt64,
+        release: UpdateReleaseInfo,
+        stageRoot: URL,
+        exitCode: Int32
+    ) {
+        guard installGeneration == generation, case .installing = phase else { return }
+        installGeneration &+= 1
+        activeSwapProcess = nil
+        activeStageRootURL = nil
+        try? FileManager.default.removeItem(at: stageRoot)
+        if exitCode == 3 || exitCode == 130 {
+            phase = .failed(
+                release: release,
+                message: L10n.tr(
+                    "等待应用退出超时或已取消，更新未安装；可随时点击「立即更新」重试。",
+                    "Timed out waiting for app to quit; update was not installed. Click Update Now to retry.",
+                    in: appLanguage
+                )
+            )
+        } else {
+            phase = .failed(
+                release: release,
+                message: L10n.tr(
+                    "安装更新失败（状态码 \(exitCode)），请重试或前往手动下载。",
+                    "Update installation failed (exit code \(exitCode)). Please retry or download manually.",
+                    in: appLanguage
+                )
+            )
         }
     }
 
@@ -732,13 +818,15 @@ public final class OTAUpdateManager: ObservableObject {
         return candidateApp
     }
 
+    @discardableResult
     nonisolated static func launchAtomicSwapScript(
         oldPID: Int32,
         targetAppURL: URL,
         stagedAppURL: URL,
         stageRoot: URL,
-        relaunch: Bool
-    ) throws {
+        relaunch: Bool,
+        onUnexpectedExitWhileAlive: (@Sendable (Int32) -> Void)? = nil
+    ) throws -> Process {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [
@@ -754,6 +842,11 @@ public final class OTAUpdateManager: ObservableObject {
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
+        if relaunch, let onUnexpectedExitWhileAlive {
+            proc.terminationHandler = { finished in
+                onUnexpectedExitWhileAlive(finished.terminationStatus)
+            }
+        }
         try proc.run()
         if !relaunch {
             proc.waitUntilExit()
@@ -763,6 +856,7 @@ public final class OTAUpdateManager: ObservableObject {
                 ])
             }
         }
+        return proc
     }
 
     /// Runs a helper subprocess and drains stderr BEFORE `waitUntilExit()` to eliminate pipe-buffer deadlocks.
@@ -863,7 +957,30 @@ public final class OTAUpdateManager: ObservableObject {
                 return false
             }
             try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", simulatedTarget.path])
-            print("[ota-self-test] PASS: zip + SHA-256 + ditto + codesign + TeamID + atomic swap verified (v\(UpdateChecker.currentVersion))")
+
+            // IS-22: Verify swap script clean abort when old PID stays alive and receives SIGTERM (cancelled quit)
+            let cancelStageRoot = tempRoot.appendingPathComponent("stage-cancel", isDirectory: true)
+            let cancelStagedApp = cancelStageRoot.appendingPathComponent("iSnip.app", isDirectory: true)
+            try FileManager.default.createDirectory(at: cancelStagedApp, withIntermediateDirectories: true)
+            let livePID = ProcessInfo.processInfo.processIdentifier
+            let waitProc = try launchAtomicSwapScript(
+                oldPID: livePID,
+                targetAppURL: simulatedTarget,
+                stagedAppURL: cancelStagedApp,
+                stageRoot: cancelStageRoot,
+                relaunch: true
+            )
+            Thread.sleep(forTimeInterval: 0.15)
+            waitProc.terminate()
+            waitProc.waitUntilExit()
+            guard waitProc.terminationStatus == 130,
+                  !FileManager.default.fileExists(atPath: cancelStageRoot.path),
+                  FileManager.default.isExecutableFile(atPath: simulatedTarget.appendingPathComponent("Contents/MacOS/iSnip").path) else {
+                fputs("[ota-self-test] FAIL: cancelled-quit wait abort did not clean up or touched target (code \(waitProc.terminationStatus))\n", stderr)
+                return false
+            }
+
+            print("[ota-self-test] PASS: zip + SHA-256 + ditto + codesign + TeamID + atomic swap + cancel recovery verified (v\(UpdateChecker.currentVersion))")
             return true
         } catch {
             fputs("[ota-self-test] FAIL: \(error.localizedDescription)\n", stderr)

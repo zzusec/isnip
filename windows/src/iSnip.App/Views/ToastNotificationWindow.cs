@@ -11,6 +11,22 @@ namespace iSnip.App.Views;
 public sealed class ToastNotificationWindow : Window
 {
     private static ToastNotificationWindow? _current;
+    private static Func<bool> _isEnabledProvider = static () => true;
+
+    public static void Configure(Func<bool> isEnabledProvider)
+    {
+        _isEnabledProvider = isEnabledProvider ?? (static () => true);
+    }
+
+    public static void DismissActive()
+    {
+        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            var cur = _current;
+            _current = null;
+            try { cur?.Close(); } catch { }
+        });
+    }
 
     private ToastNotificationWindow(string message)
     {
@@ -71,10 +87,23 @@ public sealed class ToastNotificationWindow : Window
         };
     }
 
-    public static void Show(string message, int durationMs = 2400)
+    public static void Show(string message, int durationMs = 2400, bool forceShow = false)
     {
+        if (!forceShow && !_isEnabledProvider())
+        {
+            DismissActive();
+            return;
+        }
+
         System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
         {
+            if (!forceShow && !_isEnabledProvider())
+            {
+                try { _current?.Close(); } catch { }
+                _current = null;
+                return;
+            }
+
             try { _current?.Close(); } catch { }
             var win = new ToastNotificationWindow(message);
             _current = win;

@@ -17,6 +17,9 @@ public sealed record OcrRecognitionOutput(
 
 public static class WindowsOcrService
 {
+    public static int GetMaxSupportedImageDimension()
+        => Math.Max(64, (int)Math.Min(int.MaxValue, OcrEngine.MaxImageDimension));
+
     public static IReadOnlyList<string> GetAvailableLanguageTags()
         => OcrEngine.AvailableRecognizerLanguages.Select(l => l.LanguageTag).ToList();
 
@@ -25,11 +28,9 @@ public static class WindowsOcrService
         OcrLanguageOption langOption = OcrLanguageOption.Auto,
         bool mergeParagraphLines = true)
     {
-        var qr = TryDecodeQrCode(image);
+        ArgumentNullException.ThrowIfNull(image);
 
-        var bgra = image.ToBgra32();
-        using var softwareBitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, image.Width, image.Height, BitmapAlphaMode.Premultiplied);
-        softwareBitmap.CopyFromBuffer(bgra.AsBuffer());
+        var qr = TryDecodeQrCode(image);
 
         var engine = ResolveEngine(langOption);
         if (engine == null)
@@ -37,22 +38,40 @@ public static class WindowsOcrService
             return new OcrRecognitionOutput(qr ?? "", qr, "unavailable");
         }
 
-        var result = await engine.RecognizeAsync(softwareBitmap);
-        var lineBoxes = new List<OcrLineBox>();
-        foreach (var line in result.Lines)
-        {
-            if (line.Words.Count == 0) continue;
-            var left = line.Words.Min(w => w.BoundingRect.X);
-            var top = line.Words.Min(w => w.BoundingRect.Y);
-            var right = line.Words.Max(w => w.BoundingRect.X + w.BoundingRect.Width);
-            var bottom = line.Words.Max(w => w.BoundingRect.Y + w.BoundingRect.Height);
+        var maxDim = GetMaxSupportedImageDimension();
+        var plan = OcrImageTilePlanner.PlanTiles(image, maxDim);
+        var tileResults = new List<(OcrTileSpec Tile, IReadOnlyList<OcrLineBox> Lines)>(plan.Tiles.Count);
 
-            // Windows.Media.Ocr inserts spaces between CJK words; clean spurious spaces between CJK glyphs
-            var rawLine = CleanCjkSpaces(line.Text);
-            lineBoxes.Add(new OcrLineBox(rawLine, left, top, right - left, bottom - top));
+        foreach (var tile in plan.Tiles)
+        {
+            var bgra = tile.Pixels.ToBgra32();
+            using var softwareBitmap = new SoftwareBitmap(
+                BitmapPixelFormat.Bgra8,
+                tile.Pixels.Width,
+                tile.Pixels.Height,
+                BitmapAlphaMode.Premultiplied);
+            softwareBitmap.CopyFromBuffer(bgra.AsBuffer());
+
+            var result = await engine.RecognizeAsync(softwareBitmap);
+            var lineBoxes = new List<OcrLineBox>(result.Lines.Count);
+            foreach (var line in result.Lines)
+            {
+                if (line.Words.Count == 0) continue;
+                var left = line.Words.Min(w => w.BoundingRect.X);
+                var top = line.Words.Min(w => w.BoundingRect.Y);
+                var right = line.Words.Max(w => w.BoundingRect.X + w.BoundingRect.Width);
+                var bottom = line.Words.Max(w => w.BoundingRect.Y + w.BoundingRect.Height);
+
+                // Windows.Media.Ocr inserts spaces between CJK words; clean spurious spaces between CJK glyphs
+                var rawLine = CleanCjkSpaces(line.Text);
+                lineBoxes.Add(new OcrLineBox(rawLine, left, top, right - left, bottom - top));
+            }
+
+            tileResults.Add((tile, lineBoxes));
         }
 
-        var formatted = OcrTextFormatter.FormatLines(lineBoxes, mergeParagraphLines);
+        var mergedLines = OcrImageTilePlanner.MergeTileRecognitions(tileResults);
+        var formatted = OcrTextFormatter.FormatLines(mergedLines, mergeParagraphLines);
         if (string.IsNullOrWhiteSpace(formatted) && !string.IsNullOrWhiteSpace(qr))
             formatted = qr;
 
@@ -111,29 +130,34 @@ public static class WindowsOcrService
 
     public static string? TryDecodeQrCode(PixelBufferRgba image)
     {
-        try
+        foreach (var candidate in OcrImageTilePlanner.PrepareQrScanBuffers(image))
         {
-            var source = new RGBLuminanceSource(image.Data, image.Width, image.Height, RGBLuminanceSource.BitmapFormat.RGBA32);
-            var binarizer = new HybridBinarizer(source);
-            var bitmap = new BinaryBitmap(binarizer);
-            var reader = new MultiFormatReader();
-            var hints = new Dictionary<DecodeHintType, object>
+            try
             {
-                [DecodeHintType.TRY_HARDER] = true,
-                [DecodeHintType.POSSIBLE_FORMATS] = new List<BarcodeFormat>
+                var source = new RGBLuminanceSource(candidate.Data, candidate.Width, candidate.Height, RGBLuminanceSource.BitmapFormat.RGBA32);
+                var binarizer = new HybridBinarizer(source);
+                var bitmap = new BinaryBitmap(binarizer);
+                var reader = new MultiFormatReader();
+                var hints = new Dictionary<DecodeHintType, object>
                 {
-                    BarcodeFormat.QR_CODE,
-                    BarcodeFormat.DATA_MATRIX,
-                    BarcodeFormat.AZTEC,
-                    BarcodeFormat.CODE_128
-                }
-            };
-            var res = reader.decode(bitmap, hints);
-            return res?.Text;
+                    [DecodeHintType.TRY_HARDER] = true,
+                    [DecodeHintType.POSSIBLE_FORMATS] = new List<BarcodeFormat>
+                    {
+                        BarcodeFormat.QR_CODE,
+                        BarcodeFormat.DATA_MATRIX,
+                        BarcodeFormat.AZTEC,
+                        BarcodeFormat.CODE_128
+                    }
+                };
+                var res = reader.decode(bitmap, hints);
+                if (!string.IsNullOrWhiteSpace(res?.Text))
+                    return res.Text;
+            }
+            catch
+            {
+                // Continue trying next candidate crop/scale
+            }
         }
-        catch
-        {
-            return null;
-        }
+        return null;
     }
 }

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -33,7 +34,11 @@ public sealed class RecordingOverlayWindow : Window
     private readonly Border _sysAudioBtn;
     private readonly Border _micBtn;
     private readonly Border _countdownBtn;
+    private CancellationTokenSource? _countdownCts;
+    private Task<bool>? _activeSaveFlowTask;
     private bool _isCountingDown;
+    private bool _allowClose;
+    private bool _isClosed;
 
     public event Action<string>? TrayStatusChanged;
 
@@ -102,9 +107,9 @@ public sealed class RecordingOverlayWindow : Window
         _startStopBtn.MouseLeftButtonDown += (_, e) => e.Handled = true;
         _startStopBtn.MouseLeftButtonUp += async (_, e) => { e.Handled = true; await StartOrStopAsync(); };
 
-        var closeBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Close, Strings.Tr("关闭", "Close"), () =>
+        var closeBtn = MagpieUiKit.CreateIconButton(theme, MagpieIcons.Close, Strings.Tr("关闭", "Close"), async () =>
         {
-            if (!_recorder.IsRecording) Close();
+            await HandleUserCloseRequestAsync();
         }, iconColor: theme.InkSecondary, size: 28, iconSize: 12);
 
         var bar = new Border
@@ -136,9 +141,13 @@ public sealed class RecordingOverlayWindow : Window
             Top = area.Top + 16;
         };
 
-        PreviewKeyDown += (_, e) =>
+        PreviewKeyDown += async (_, e) =>
         {
-            if (e.Key == WpfKey.Escape && !_recorder.IsRecording) { Close(); e.Handled = true; }
+            if (e.Key == WpfKey.Escape && !_recorder.IsFinalizing)
+            {
+                e.Handled = true;
+                await HandleUserCloseRequestAsync();
+            }
         };
 
         _recorder.Tick += elapsed =>
@@ -146,24 +155,172 @@ public sealed class RecordingOverlayWindow : Window
             var txt = RecordingVideoSpec.FormatDuration(elapsed);
             Dispatcher.BeginInvoke(() =>
             {
+                if (_isClosed || _recorder.IsFinalizing) return;
                 _timerLabel.Text = txt;
                 TrayStatusChanged?.Invoke($"iSnip REC {txt}");
             });
         };
 
+        _recorder.AudioNoticeChanged += notice =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosed) return;
+                ToastNotificationWindow.Show(notice, 3600, forceShow: true);
+            });
+        };
+
+        _recorder.RecordingFailed += ex =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosed || _recorder.IsFinalizing) return;
+                TrayStatusChanged?.Invoke("iSnip");
+                System.Windows.MessageBox.Show(
+                    this,
+                    Strings.Tr($"屏幕录像过程中发生错误，录制已停止：\n{ex.Message}", $"Screen recording stopped due to an error:\n{ex.Message}"),
+                    Strings.Tr("录屏失败", "Recording Failed"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                ForceCloseCleanly();
+            });
+        };
+
         Closed += (_, _) =>
         {
+            _isClosed = true;
+            CancelCountdownInternal();
             try { _regionFrame.Close(); } catch { }
             TrayStatusChanged?.Invoke("iSnip");
             _recorder.Dispose();
         };
     }
 
+    public bool IsCountingDown => _isCountingDown;
     public bool IsRecording => _recorder.IsRecording;
+    public bool IsFinalizing => _recorder.IsFinalizing;
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!_allowClose && (_recorder.IsRecording || _recorder.IsFinalizing))
+        {
+            e.Cancel = true;
+            _ = Dispatcher.BeginInvoke(async () => await HandleUserCloseRequestAsync());
+            return;
+        }
+        base.OnClosing(e);
+    }
+
+    private void ForceCloseCleanly()
+    {
+        _allowClose = true;
+        Close();
+    }
+
+    private void CancelCountdownInternal()
+    {
+        _isCountingDown = false;
+        if (_countdownCts != null)
+        {
+            try { _countdownCts.Cancel(); } catch { }
+            _countdownCts.Dispose();
+            _countdownCts = null;
+        }
+    }
+
+    public void CancelCountdownAndClose()
+    {
+        CancelCountdownInternal();
+        ForceCloseCleanly();
+    }
+
+    public async Task DiscardAndCloseAsync()
+    {
+        CancelCountdownInternal();
+        await _recorder.DiscardAsync();
+        ForceCloseCleanly();
+    }
+
+    public Task<bool> StopAndSaveForExitAsync()
+    {
+        if (_activeSaveFlowTask != null)
+            return _activeSaveFlowTask;
+        if (!_recorder.IsRecording && !_recorder.IsFinalizing)
+        {
+            CancelCountdownAndClose();
+            return Task.FromResult(true);
+        }
+        _activeSaveFlowTask = StopAndPersistCoreAsync();
+        return _activeSaveFlowTask;
+    }
+
+    public Task<bool> WaitForActiveFinalizationAsync()
+        => _activeSaveFlowTask ?? StopAndPersistCoreAsync();
+
+    private async Task HandleUserCloseRequestAsync()
+    {
+        if (_isCountingDown)
+        {
+            CancelCountdownAndClose();
+            return;
+        }
+
+        if (_recorder.IsFinalizing)
+            return;
+
+        if (!_recorder.IsRecording)
+        {
+            ForceCloseCleanly();
+            return;
+        }
+
+        var choice = System.Windows.MessageBox.Show(
+            this,
+            Strings.Tr(
+                "当前正在录制屏幕。\n\n• 点击「是」：停止并保存本次录像\n• 点击「否」：放弃并删除当前未保存的录制内容\n• 点击「取消」：继续录屏",
+                "Screen recording is in progress.\n\n• Yes: Stop and save recording\n• No: Discard unsaved recording\n• Cancel: Keep recording"),
+            Strings.Tr("结束屏幕录像", "Screen Recording"),
+            MessageBoxButton.YesNoCancel,
+            MessageBoxImage.Question,
+            MessageBoxResult.Cancel);
+
+        if (choice == MessageBoxResult.Yes)
+        {
+            await StopAndSaveForExitAsync();
+        }
+        else if (choice == MessageBoxResult.No)
+        {
+            var confirmDiscard = System.Windows.MessageBox.Show(
+                this,
+                Strings.Tr("确认放弃当前屏幕录像？未保存的内容将被删除。", "Confirm discarding the current screen recording?"),
+                Strings.Tr("放弃录像", "Discard Recording"),
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Warning,
+                MessageBoxResult.Cancel);
+            if (confirmDiscard == MessageBoxResult.OK)
+                await DiscardAndCloseAsync();
+        }
+    }
 
     public async Task StopIfRecordingAsync()
     {
-        if (_recorder.IsRecording) await StartOrStopAsync();
+        if (_isCountingDown)
+        {
+            CancelCountdownInternal();
+            ResetIdleControls();
+            return;
+        }
+        if (_recorder.IsRecording)
+            await StopAndSaveForExitAsync();
+    }
+
+    private void ResetIdleControls()
+    {
+        _timerLabel.Text = $"{_region.Width}×{_region.Height}";
+        _startStopLabel.Text = Strings.Tr("开始录制", "Record");
+        _pauseBtn.Visibility = Visibility.Collapsed;
+        _startStopBtn.IsEnabled = true;
+        _fmtBtn.IsEnabled = _fpsBtn.IsEnabled = _sysAudioBtn.IsEnabled = _micBtn.IsEnabled = _countdownBtn.IsEnabled = true;
     }
 
     private static Border MakePillToggle(MagpieTheme theme, string text, bool active, Action onClick)
@@ -205,7 +362,7 @@ public sealed class RecordingOverlayWindow : Window
 
     private void ToggleFormat()
     {
-        if (_recorder.IsRecording) return;
+        if (_recorder.IsRecording || _isCountingDown || _recorder.IsFinalizing) return;
         _config.RecordingFormat = _config.RecordingFormat == RecordingFormat.Mp4 ? RecordingFormat.Gif : RecordingFormat.Mp4;
         SetPillState(_fmtBtn, true, _config.RecordingFormat.ToString().ToUpperInvariant());
         _config.Save();
@@ -213,7 +370,7 @@ public sealed class RecordingOverlayWindow : Window
 
     private void ToggleFps()
     {
-        if (_recorder.IsRecording) return;
+        if (_recorder.IsRecording || _isCountingDown || _recorder.IsFinalizing) return;
         _config.RecordingFps = _config.RecordingFps == 30 ? 60 : 30;
         SetPillState(_fpsBtn, true, $"{_config.RecordingFps} FPS");
         _config.Save();
@@ -221,7 +378,7 @@ public sealed class RecordingOverlayWindow : Window
 
     private void ToggleSysAudio()
     {
-        if (_recorder.IsRecording) return;
+        if (_recorder.IsRecording || _isCountingDown || _recorder.IsFinalizing) return;
         _config.RecordSystemAudio = !_config.RecordSystemAudio;
         MagpieUiKit.RefreshIconButtonState(_sysAudioBtn);
         _config.Save();
@@ -229,7 +386,7 @@ public sealed class RecordingOverlayWindow : Window
 
     private void ToggleMic()
     {
-        if (_recorder.IsRecording) return;
+        if (_recorder.IsRecording || _isCountingDown || _recorder.IsFinalizing) return;
         _config.RecordMicrophone = !_config.RecordMicrophone;
         MagpieUiKit.RefreshIconButtonState(_micBtn);
         _config.Save();
@@ -237,7 +394,7 @@ public sealed class RecordingOverlayWindow : Window
 
     private void ToggleCountdown()
     {
-        if (_recorder.IsRecording) return;
+        if (_recorder.IsRecording || _isCountingDown || _recorder.IsFinalizing) return;
         _config.RecordCountdown3s = !_config.RecordCountdown3s;
         SetPillState(_countdownBtn, _config.RecordCountdown3s);
         _config.Save();
@@ -252,20 +409,57 @@ public sealed class RecordingOverlayWindow : Window
 
     private async Task StartOrStopAsync()
     {
-        if (_isCountingDown) return;
+        if (_isCountingDown)
+        {
+            // Allow clicking button during countdown to cancel countdown cleanly
+            CancelCountdownInternal();
+            ResetIdleControls();
+            return;
+        }
+
+        if (_recorder.IsFinalizing)
+            return;
 
         if (!_recorder.IsRecording)
         {
             if (_config.RecordCountdown3s)
             {
+                CancelCountdownInternal();
+                var cts = new CancellationTokenSource();
+                _countdownCts = cts;
                 _isCountingDown = true;
-                for (var c = 3; c >= 1; c--)
+                _startStopLabel.Text = Strings.Tr("取消", "Cancel");
+                _fmtBtn.IsEnabled = _fpsBtn.IsEnabled = _sysAudioBtn.IsEnabled = _micBtn.IsEnabled = _countdownBtn.IsEnabled = false;
+
+                try
                 {
-                    _timerLabel.Text = Strings.Tr($"准备 {c}…", $"In {c}...");
-                    await Task.Delay(950);
+                    for (var c = 3; c >= 1; c--)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        if (_isClosed || !IsLoaded) return;
+                        _timerLabel.Text = Strings.Tr($"准备 {c}…", $"In {c}...");
+                        await Task.Delay(950, cts.Token);
+                    }
+                    cts.Token.ThrowIfCancellationRequested();
                 }
-                _isCountingDown = false;
+                catch (OperationCanceledException)
+                {
+                    if (!_isClosed) ResetIdleControls();
+                    return;
+                }
+                finally
+                {
+                    if (ReferenceEquals(_countdownCts, cts))
+                    {
+                        _countdownCts = null;
+                        _isCountingDown = false;
+                    }
+                    cts.Dispose();
+                }
             }
+
+            if (_isClosed || !IsLoaded)
+                return;
 
             var ext = _config.RecordingFormat == RecordingFormat.Gif ? "gif" : "mp4";
             var outPath = ClipboardAndFileService.GenerateUniqueFilePath(_config.ResolveSaveDirectory(), "iSnip_Rec", ext);
@@ -274,25 +468,62 @@ public sealed class RecordingOverlayWindow : Window
                 _region, _targetHwnd, _config.RecordingFormat, _config.RecordingQuality, _config.RecordingFps,
                 _config.RecordSystemAudio, _config.RecordMicrophone, _config.RecordShowCursor, _config.RecordMouseClickRipple, outPath);
 
-            _recorder.Start(opts);
-            _startStopLabel.Text = Strings.Tr("停止保存", "Stop");
-            _pauseBtn.Visibility = Visibility.Visible;
-            _fmtBtn.IsEnabled = _fpsBtn.IsEnabled = _sysAudioBtn.IsEnabled = _micBtn.IsEnabled = _countdownBtn.IsEnabled = false;
+            try
+            {
+                _recorder.Start(opts);
+                _startStopLabel.Text = Strings.Tr("停止保存", "Stop");
+                _pauseBtn.Visibility = Visibility.Visible;
+                _fmtBtn.IsEnabled = _fpsBtn.IsEnabled = _sysAudioBtn.IsEnabled = _micBtn.IsEnabled = _countdownBtn.IsEnabled = false;
+            }
+            catch (Exception ex)
+            {
+                ResetIdleControls();
+                System.Windows.MessageBox.Show(
+                    this,
+                    Strings.Tr($"无法启动屏幕录像：\n{ex.Message}", $"Failed to start screen recording:\n{ex.Message}"),
+                    Strings.Tr("录屏启动失败", "Recording Failed"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
         }
         else
         {
-            _startStopBtn.IsEnabled = false;
-            _timerLabel.Text = Strings.Tr("封装中…", "Saving...");
+            await StopAndSaveForExitAsync();
+        }
+    }
+
+    private async Task<bool> StopAndPersistCoreAsync()
+    {
+        _startStopBtn.IsEnabled = false;
+        _pauseBtn.IsEnabled = false;
+        _timerLabel.Text = Strings.Tr("封装中…", "Saving...");
+        TrayStatusChanged?.Invoke(Strings.Tr("iSnip 正在封装录像…", "iSnip Saving..."));
+
+        try
+        {
             var saved = await _recorder.StopAsync();
-            if (!string.IsNullOrEmpty(saved))
+            ClipboardAndFileService.CopyFileDropToClipboard(saved);
+            var len = new FileInfo(saved).Length;
+            ToastNotificationWindow.Show(Strings.Tr(
+                $"录屏已保存并复制文件：{Path.GetFileName(saved)} ({iSnip.Core.Imaging.PngSmartCompressor.FormatByteCount(len)})",
+                $"Recording saved & copied: {Path.GetFileName(saved)} ({iSnip.Core.Imaging.PngSmartCompressor.FormatByteCount(len)})"), 3400);
+            ForceCloseCleanly();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            TrayStatusChanged?.Invoke("iSnip");
+            if (!_isClosed)
             {
-                ClipboardAndFileService.CopyFileDropToClipboard(saved);
-                var len = new FileInfo(saved).Length;
-                ToastNotificationWindow.Show(Strings.Tr(
-                    $"录屏已保存并复制文件：{Path.GetFileName(saved)} ({iSnip.Core.Imaging.PngSmartCompressor.FormatByteCount(len)})",
-                    $"Recording saved & copied: {Path.GetFileName(saved)} ({iSnip.Core.Imaging.PngSmartCompressor.FormatByteCount(len)})"), 3400);
+                System.Windows.MessageBox.Show(
+                    this,
+                    Strings.Tr($"录像保存或编码失败：\n{ex.Message}", $"Failed to encode or save screen recording:\n{ex.Message}"),
+                    Strings.Tr("录屏失败", "Recording Failed"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                ForceCloseCleanly();
             }
-            Close();
+            return false;
         }
     }
 }

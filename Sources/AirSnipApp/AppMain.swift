@@ -1114,6 +1114,42 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             }
             MemoryReclaimer.schedule()
         }
+        rec.onGIFConversionFailedWithSource = { [weak self] preservedMP4URL, durationSec, width, height, errMsg in
+            guard let self else {
+                try? FileManager.default.removeItem(at: preservedMP4URL)
+                return
+            }
+            self.activeRecordingSession = nil
+            self.syncStatusBarRecordingIndicator(phase: .stopped, elapsed: 0)
+            var cfg = self.config
+            let showToast = cfg.showCompletionToast
+            if let savedURL = OutputService.recoverPreservedMP4AfterGIFFailure(
+                preservedMP4URL: preservedMP4URL,
+                durationSeconds: durationSec,
+                pixelWidth: width,
+                pixelHeight: height,
+                errorMessage: errMsg,
+                config: &cfg,
+                configSaveURL: self.configURL
+            ) {
+                self.updateConfig { current in
+                    current.lastSaveDirectory = cfg.lastSaveDirectory
+                }
+                if showToast {
+                    let durText = RecordingVideoSpec.formatDuration(durationSec)
+                    ToastHUD.show(
+                        L10n.tr("已恢复并保存 MP4 原片 (\(durText))", "Recovered & Saved Original MP4 (\(durText))", in: cfg.language),
+                        symbol: "video.fill",
+                        duration: 3.4,
+                        actionTitle: L10n.tr("访达", "Finder", in: cfg.language),
+                        onAction: {
+                            NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                        }
+                    )
+                }
+            }
+            MemoryReclaimer.schedule()
+        }
         rec.onCancel = { [weak self] in
             self?.activeRecordingSession = nil
             self?.syncStatusBarRecordingIndicator(phase: .stopped, elapsed: 0)
@@ -1130,6 +1166,35 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         default:
             return false
         }
+    }
+
+    public func confirmReadyForOTAInstall() -> Bool {
+        guard hasProtectedActiveRecording else { return true }
+        let lang = config.language
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.tr(
+            "正在屏幕录像，是否放弃当前录制并立即安装更新？",
+            "Screen recording is in progress. Discard current recording and install update now?",
+            in: lang
+        )
+        alert.informativeText = L10n.tr(
+            "建议先选择「暂不更新」，完成并保存当前录屏后再升级；选择「放弃录像并更新」将丢弃未保存的录制内容。",
+            "Choose Keep Recording to finish and save your recording first, or Discard & Update to discard the unsaved recording.",
+            in: lang
+        )
+        alert.addButton(withTitle: L10n.tr("暂不更新（继续录屏）", "Keep Recording", in: lang))
+        alert.addButton(withTitle: L10n.tr("放弃录像并更新", "Discard & Update", in: lang))
+        if alert.runModal() == .alertSecondButtonReturn {
+            discardActiveRecordingSynchronouslyForTermination()
+            return true
+        }
+        return false
+    }
+
+    public func notifyTerminationCancelled() {
+        otaUpdater.handleTerminationCancelled()
     }
 
     public func discardActiveRecordingSynchronouslyForTermination() {
@@ -1207,6 +1272,7 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
                 ctrl.discardActiveRecordingSynchronouslyForTermination()
                 return .terminateNow
             }
+            ctrl.notifyTerminationCancelled()
             return .terminateCancel
         }
     }
@@ -1224,6 +1290,11 @@ public enum AirSnipMain {
     public static func main() {
         if CommandLine.arguments.contains("--ocr-worker") {
             OCRWorkerProcess.runMainLoop()
+        }
+        if let faultIdx = CommandLine.arguments.firstIndex(of: "--write-fault-self-test"),
+           faultIdx + 1 < CommandLine.arguments.count {
+            let ok = SmokeTestRunner.runIsolatedWriteFaultProbe(targetFilePath: CommandLine.arguments[faultIdx + 1])
+            exit(ok ? 0 : 1)
         }
         if CommandLine.arguments.contains("--ota-self-test") {
             let ok = OTAUpdateManager.runSelfTest()

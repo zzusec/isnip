@@ -414,10 +414,11 @@ public enum AccessibilityService {
     }
 }
 
-private struct OutputFileFingerprint: Equatable, Sendable {
-    let size: UInt64
-    let modificationDate: Date
-    let inode: UInt64
+public struct OutputFileFingerprint: Equatable, Sendable {
+    public let size: UInt64
+    public let modificationSec: Int
+    public let modificationNsec: Int
+    public let inode: UInt64
 }
 
 @MainActor
@@ -603,56 +604,61 @@ public enum OutputService {
         return candidate
     }
 
-    private nonisolated static func fileFingerprint(at url: URL) -> OutputFileFingerprint? {
-        let path = url.path
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let sizeNum = attrs[.size] as? NSNumber,
-              let mtime = attrs[.modificationDate] as? Date,
-              let inodeNum = attrs[.systemFileNumber] as? NSNumber else {
+    public nonisolated static func fileFingerprint(at url: URL) -> OutputFileFingerprint? {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
             return nil
         }
         return OutputFileFingerprint(
-            size: sizeNum.uint64Value,
-            modificationDate: mtime,
-            inode: inodeNum.uint64Value
+            size: UInt64(max(0, st.st_size)),
+            modificationSec: st.st_mtimespec.tv_sec,
+            modificationNsec: st.st_mtimespec.tv_nsec,
+            inode: UInt64(st.st_ino)
         )
     }
 
-    /// Writes compressed PNG bytes into an existing file ONLY if the path still exists with the exact
-    /// expected `(size, modificationDate, inode)` fingerprint (no `O_CREAT`, so deleted files never resurrect).
-    private nonisolated static func writeCompressedPngIfUnmodified(
+    /// Atomically replaces an existing unmodified PNG file using a private same-directory staging file
+    /// and `renamex_np(..., RENAME_SWAP)` (with rollback if modified in-flight, and `ENOENT` safety so
+    /// deleted files never resurrect). Partial write failures (`ENOSPC`, `RLIMIT_FSIZE`, `EIO`) only touch
+    /// the private staging file and leave the original target file 100% intact.
+    public nonisolated static func writeCompressedPngIfUnmodified(
         _ data: Data,
         to url: URL,
         expected: OutputFileFingerprint
     ) -> OutputFileFingerprint? {
-        guard let beforeOpen = fileFingerprint(at: url), beforeOpen == expected else {
+        guard !data.isEmpty else { return nil }
+        var targetStat = stat()
+        guard Darwin.lstat(url.path, &targetStat) == 0,
+              (targetStat.st_mode & S_IFMT) == S_IFREG,
+              let beforeStage = fileFingerprint(at: url),
+              beforeStage == expected else {
             return nil
         }
-        let fd = Darwin.open(url.path, O_WRONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return nil }
-        var shouldClose = true
+
+        let dirURL = url.deletingLastPathComponent()
+        let stageURL = dirURL.appendingPathComponent(".\(url.lastPathComponent).isnip-opt-\(UUID().uuidString).tmp")
+        let stagePath = stageURL.path
+        let fileMode = mode_t(targetStat.st_mode & 0o777)
+        let stageFD = Darwin.open(stagePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, fileMode == 0 ? 0o644 : fileMode)
+        guard stageFD >= 0 else { return nil }
+
+        var stageClosed = false
+        var stageNeedsCleanup = true
         defer {
-            if shouldClose {
-                Darwin.close(fd)
+            if !stageClosed {
+                _ = Darwin.close(stageFD)
+            }
+            if stageNeedsCleanup {
+                _ = Darwin.unlink(stagePath)
             }
         }
 
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              UInt64(st.st_ino) == expected.inode,
-              UInt64(max(0, st.st_size)) == expected.size,
-              let afterOpen = fileFingerprint(at: url),
-              afterOpen == expected else {
-            return nil
-        }
-
         let wroteAll = data.withUnsafeBytes { rawBuf -> Bool in
-            guard let base = rawBuf.baseAddress else { return data.isEmpty }
+            guard let base = rawBuf.baseAddress else { return false }
             var offset = 0
             while offset < data.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                let n = Darwin.write(stageFD, base.advanced(by: offset), data.count - offset)
                 if n < 0 {
                     if errno == EINTR { continue }
                     return false
@@ -662,14 +668,47 @@ public enum OutputService {
             }
             return true
         }
-        guard wroteAll, Darwin.ftruncate(fd, off_t(data.count)) == 0 else {
+        guard wroteAll else { return nil }
+        _ = Darwin.fsync(stageFD)
+        stageClosed = true
+        guard Darwin.close(stageFD) == 0 else { return nil }
+
+        var stagedStat = stat()
+        guard Darwin.lstat(stagePath, &stagedStat) == 0,
+              UInt64(max(0, stagedStat.st_size)) == UInt64(data.count),
+              let rightBeforeCommit = fileFingerprint(at: url),
+              rightBeforeCommit == expected else {
             return nil
         }
-        shouldClose = false
-        guard Darwin.close(fd) == 0 else {
-            return nil
+
+        if Darwin.renamex_np(stagePath, url.path, UInt32(RENAME_SWAP)) == 0 {
+            // `stagePath` now holds the swapped-out original file. Verify it was still `expected`;
+            // if modified in the microsecond window before swap, swap the user's file right back!
+            if let swappedOut = fileFingerprint(at: stageURL), swappedOut == expected {
+                _ = Darwin.unlink(stagePath)
+                stageNeedsCleanup = false
+                return fileFingerprint(at: url)
+            } else {
+                _ = Darwin.renamex_np(stagePath, url.path, UInt32(RENAME_SWAP))
+                _ = Darwin.unlink(stagePath)
+                stageNeedsCleanup = false
+                return nil
+            }
         }
-        return fileFingerprint(at: url)
+
+        let swapErr = errno
+        if swapErr == ENOTSUP || swapErr == EINVAL {
+            // Fallback for filesystems without `RENAME_SWAP` (e.g. SMB / FAT / exFAT):
+            // staging file is already completely flushed on disk, so `rename(2)` cannot partial-write.
+            guard let rechecked = fileFingerprint(at: url), rechecked == expected else {
+                return nil
+            }
+            if Darwin.rename(stagePath, url.path) == 0 {
+                stageNeedsCleanup = false
+                return fileFingerprint(at: url)
+            }
+        }
+        return nil
     }
 
     private static func writeEncodedImage(
@@ -965,6 +1004,91 @@ public enum OutputService {
         }
     }
 
+    /// Safely persists a temporary recording file to `destURL` via same-directory staging and atomic replacement.
+    /// Never deletes `sourceURL` or an existing `destURL` unless the new file is verified persisted on disk.
+    public nonisolated static func persistRecordingAtomically(
+        from sourceURL: URL,
+        to destURL: URL,
+        stageCopyOverride: ((URL, URL) throws -> Void)? = nil
+    ) throws {
+        let fm = FileManager.default
+        let srcStd = sourceURL.standardizedFileURL
+        let dstStd = destURL.standardizedFileURL
+        if srcStd == dstStd {
+            let attrs = try fm.attributesOfItem(atPath: dstStd.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else {
+                throw ScreenRecordingError.noFramesCaptured
+            }
+            return
+        }
+
+        let srcAttrs = try fm.attributesOfItem(atPath: srcStd.path)
+        let srcSize = (srcAttrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard srcSize > 0 else {
+            throw ScreenRecordingError.noFramesCaptured
+        }
+
+        let destDir = dstStd.deletingLastPathComponent()
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let stageURL = destDir.appendingPathComponent(".\(dstStd.lastPathComponent).isnip-rec-stage-\(UUID().uuidString).tmp")
+        defer {
+            if fm.fileExists(atPath: stageURL.path) {
+                try? fm.removeItem(at: stageURL)
+            }
+        }
+
+        if let stageCopyOverride {
+            try stageCopyOverride(srcStd, stageURL)
+        } else {
+            try fm.copyItem(at: srcStd, to: stageURL)
+        }
+
+        let stagedAttrs = try fm.attributesOfItem(atPath: stageURL.path)
+        let stagedSize = (stagedAttrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard stagedSize == srcSize && stagedSize > 0 else {
+            throw NSError(
+                domain: "iSnip.RecordingSave",
+                code: 5,
+                userInfo: [
+                    NSLocalizedDescriptionKey: L10n.tr(
+                        "录像写入校验未通过，原片已保留",
+                        "Recording write verification failed; original file preserved"
+                    )
+                ]
+            )
+        }
+
+        if fm.fileExists(atPath: dstStd.path) {
+            _ = try fm.replaceItemAt(
+                dstStd,
+                withItemAt: stageURL,
+                backupItemName: ".\(dstStd.lastPathComponent).isnip-bak-\(UUID().uuidString)",
+                options: []
+            )
+        } else {
+            try fm.moveItem(at: stageURL, to: dstStd)
+        }
+
+        let finalAttrs = try fm.attributesOfItem(atPath: dstStd.path)
+        let finalSize = (finalAttrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard finalSize == srcSize && finalSize > 0 else {
+            throw NSError(
+                domain: "iSnip.RecordingSave",
+                code: 6,
+                userInfo: [
+                    NSLocalizedDescriptionKey: L10n.tr(
+                        "目标录像校验失败，原片已保留",
+                        "Destination recording verification failed; original file preserved"
+                    )
+                ]
+            )
+        }
+
+        try? fm.removeItem(at: srcStd)
+    }
+
     public static func saveRecording(
         outcome: ScreenRecordingOutcome,
         config: inout AirSnipConfig,
@@ -972,12 +1096,6 @@ public enum OutputService {
         configSaveURL: URL = AirSnipConfig.defaultConfigFileURL()
     ) -> URL? {
         let fm = FileManager.default
-        defer {
-            if fm.fileExists(atPath: outcome.temporaryFileURL.path) {
-                try? fm.removeItem(at: outcome.temporaryFileURL)
-            }
-        }
-
         let ext = outcome.format.fileExtension
         let baseName = config.nameStyle.formatBaseName()
 
@@ -985,76 +1103,140 @@ public enum OutputService {
             let dir = defaultSaveDirectoryURL(for: config)
             let dest = uniqueSaveDestinationURL(directory: dir, baseName: baseName, ext: ext)
             do {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                if fm.fileExists(atPath: dest.path) {
-                    try fm.removeItem(at: dest)
-                }
-                do {
-                    try fm.moveItem(at: outcome.temporaryFileURL, to: dest)
-                } catch {
-                    try fm.copyItem(at: outcome.temporaryFileURL, to: dest)
-                }
+                try persistRecordingAtomically(from: outcome.temporaryFileURL, to: dest)
                 if config.recording.copyFileToClipboard {
                     copyFileToClipboard(dest)
                 }
                 return dest
             } catch {
-                // Fall back to Save As panel so recorded video is never lost
+                // Keep `outcome.temporaryFileURL` intact and fall through to Save As / Recovery loop
             }
         }
 
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSSavePanel()
-        panel.title = L10n.tr("保存屏幕录像", "Save Screen Recording", in: config.language)
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        switch outcome.format {
-        case .gif:
-            panel.allowedContentTypes = [.gif]
-        case .mov:
-            panel.allowedContentTypes = [.quickTimeMovie]
-        case .mp4:
-            panel.allowedContentTypes = [.mpeg4Movie]
-        }
-        panel.nameFieldStringValue = "\(baseName).\(ext)"
-
-        let defaultDir = defaultSaveDirectoryURL(for: config)
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: defaultDir.path, isDirectory: &isDir), isDir.boolValue {
-            panel.directoryURL = defaultDir
-        } else {
-            panel.directoryURL = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        }
-
-        guard panel.runModal() == .OK, var chosenURL = panel.url else {
-            return nil
-        }
-        if chosenURL.pathExtension.lowercased() != ext {
-            chosenURL = chosenURL.deletingPathExtension().appendingPathExtension(ext)
-        }
-
-        do {
-            try fm.createDirectory(at: chosenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: chosenURL.path) {
-                try fm.removeItem(at: chosenURL)
+        while true {
+            NSApp.activate(ignoringOtherApps: true)
+            let panel = NSSavePanel()
+            panel.title = L10n.tr("保存屏幕录像", "Save Screen Recording", in: config.language)
+            panel.canCreateDirectories = true
+            panel.isExtensionHidden = false
+            switch outcome.format {
+            case .gif:
+                panel.allowedContentTypes = [.gif]
+            case .mov:
+                panel.allowedContentTypes = [.quickTimeMovie]
+            case .mp4:
+                panel.allowedContentTypes = [.mpeg4Movie]
             }
+            panel.nameFieldStringValue = "\(baseName).\(ext)"
+
+            let defaultDir = defaultSaveDirectoryURL(for: config)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: defaultDir.path, isDirectory: &isDir), isDir.boolValue {
+                panel.directoryURL = defaultDir
+            } else {
+                panel.directoryURL = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            }
+
+            if panel.runModal() != .OK || panel.url == nil {
+                let confirm = NSAlert()
+                confirm.alertStyle = .warning
+                confirm.messageText = L10n.tr("尚未保存本次屏幕录像", "Screen Recording Not Saved Yet", in: config.language)
+                confirm.informativeText = L10n.tr(
+                    "选择「继续保存」可重新指定保存目录；选择「在访达中显示原片」将保留临时录像文件；选择「放弃并删除」将永久删除本次录像。",
+                    "Choose Keep Saving to pick another folder, Reveal Original to keep the temporary recording file, or Discard to delete it.",
+                    in: config.language
+                )
+                confirm.addButton(withTitle: L10n.tr("继续保存…", "Keep Saving…", in: config.language))
+                confirm.addButton(withTitle: L10n.tr("在访达中显示原片", "Reveal Original", in: config.language))
+                confirm.addButton(withTitle: L10n.tr("放弃并删除", "Discard", in: config.language))
+                let choice = confirm.runModal()
+                if choice == .alertFirstButtonReturn {
+                    continue
+                } else if choice == .alertSecondButtonReturn {
+                    NSWorkspace.shared.activateFileViewerSelecting([outcome.temporaryFileURL])
+                    return nil
+                } else {
+                    try? fm.removeItem(at: outcome.temporaryFileURL)
+                    return nil
+                }
+            }
+
+            var chosenURL = panel.url!
+            if chosenURL.pathExtension.lowercased() != ext {
+                chosenURL = chosenURL.deletingPathExtension().appendingPathExtension(ext)
+            }
+
             do {
-                try fm.moveItem(at: outcome.temporaryFileURL, to: chosenURL)
+                try persistRecordingAtomically(from: outcome.temporaryFileURL, to: chosenURL)
+                config.lastSaveDirectory = chosenURL.deletingLastPathComponent().path
+                try? config.save(to: configSaveURL)
+                if config.recording.copyFileToClipboard {
+                    copyFileToClipboard(chosenURL)
+                }
+                return chosenURL
             } catch {
-                try fm.copyItem(at: outcome.temporaryFileURL, to: chosenURL)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L10n.tr("保存失败，录像原片已安全保留", "Failed to Save — Original Recording Preserved", in: config.language)
+                alert.informativeText = L10n.tr(
+                    "\(error.localizedDescription)\n\n原片位置：\(outcome.temporaryFileURL.path)",
+                    "\(error.localizedDescription)\n\nOriginal file: \(outcome.temporaryFileURL.path)",
+                    in: config.language
+                )
+                alert.addButton(withTitle: L10n.tr("重试另存为…", "Choose Another Location…", in: config.language))
+                alert.addButton(withTitle: L10n.tr("在访达中显示原片", "Reveal Original", in: config.language))
+                alert.addButton(withTitle: L10n.tr("放弃并删除", "Discard", in: config.language))
+                let recovery = alert.runModal()
+                if recovery == .alertFirstButtonReturn {
+                    continue
+                } else if recovery == .alertSecondButtonReturn {
+                    NSWorkspace.shared.activateFileViewerSelecting([outcome.temporaryFileURL])
+                    return nil
+                } else {
+                    try? fm.removeItem(at: outcome.temporaryFileURL)
+                    return nil
+                }
             }
-            config.lastSaveDirectory = chosenURL.deletingLastPathComponent().path
-            try? config.save(to: configSaveURL)
-            if config.recording.copyFileToClipboard {
-                copyFileToClipboard(chosenURL)
-            }
-            return chosenURL
-        } catch {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = L10n.tr("保存失败", "Failed to Save", in: config.language)
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
+        }
+    }
+
+    public static func recoverPreservedMP4AfterGIFFailure(
+        preservedMP4URL: URL,
+        durationSeconds: Double,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        errorMessage: String,
+        config: inout AirSnipConfig,
+        configSaveURL: URL = AirSnipConfig.defaultConfigFileURL()
+    ) -> URL? {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.tr("GIF 转换失败，MP4 原片已完整保留", "GIF Conversion Failed — Original MP4 Preserved", in: config.language)
+        alert.informativeText = L10n.tr(
+            "\(errorMessage)\n\n您可以直接保存已录好的高清 MP4 原片，或在访达中打开恢复文件。",
+            "\(errorMessage)\n\nYou can save the recorded MP4 video directly or reveal it in Finder.",
+            in: config.language
+        )
+        alert.addButton(withTitle: L10n.tr("保存 MP4 原片…", "Save Original MP4…", in: config.language))
+        alert.addButton(withTitle: L10n.tr("在访达中显示原片", "Reveal Original MP4", in: config.language))
+        alert.addButton(withTitle: L10n.tr("放弃并删除", "Discard", in: config.language))
+        let choice = alert.runModal()
+        if choice == .alertFirstButtonReturn {
+            let fallbackOutcome = ScreenRecordingOutcome(
+                temporaryFileURL: preservedMP4URL,
+                format: .mp4,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                durationSeconds: durationSeconds,
+                hadAudioTrack: false
+            )
+            return saveRecording(outcome: fallbackOutcome, config: &config, forceDialog: true, configSaveURL: configSaveURL)
+        } else if choice == .alertSecondButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([preservedMP4URL])
+            return nil
+        } else {
+            try? FileManager.default.removeItem(at: preservedMP4URL)
             return nil
         }
     }
@@ -1346,7 +1528,7 @@ public struct UpdateReleaseInfo: Equatable, Sendable {
 
 public enum UpdateChecker {
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.21"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.23"
     }
 
     public static var releaseRepo: String {

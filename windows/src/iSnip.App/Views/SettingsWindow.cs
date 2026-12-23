@@ -9,6 +9,7 @@ using iSnip.App.Services;
 using iSnip.Core.Imaging;
 using iSnip.Core.L10n;
 using iSnip.Core.Models;
+using iSnip.Core.Ocr;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfCursors = System.Windows.Input.Cursors;
 using WpfKey = System.Windows.Input.Key;
@@ -125,16 +126,16 @@ public sealed class SettingsWindow : Window
             Strings.Tr("检查更新", "Check for Updates"),
             async () =>
             {
-                ToastNotificationWindow.Show(Strings.Tr("正在检查 GitHub Releases 更新…", "Checking for updates..."));
+                ToastNotificationWindow.Show(Strings.Tr("正在检查 GitHub Releases 更新…", "Checking for updates..."), forceShow: true);
                 var info = await StartupAndUpdateService.CheckForUpdatesAsync();
                 if (info != null)
                 {
-                    ToastNotificationWindow.Show(Strings.Tr($"发现新版本 v{info.Version}", $"New version v{info.Version} available"));
+                    ToastNotificationWindow.Show(Strings.Tr($"发现新版本 v{info.Version}", $"New version v{info.Version} available"), forceShow: true);
                     StartupAndUpdateService.OpenUrl(info.DownloadUrl ?? info.HtmlUrl);
                 }
                 else
                 {
-                    ToastNotificationWindow.Show(Strings.Tr($"已是最新版本 v{AppConfig.CurrentVersion}", $"Up to date (v{AppConfig.CurrentVersion})"));
+                    ToastNotificationWindow.Show(Strings.Tr($"已是最新版本 v{AppConfig.CurrentVersion}", $"Up to date (v{AppConfig.CurrentVersion})"), forceShow: true);
                 }
             },
             iconColor: theme.InkSecondary,
@@ -396,13 +397,13 @@ public sealed class SettingsWindow : Window
         [
             ("外观 主题 浅色 深色 theme dark light", Strings.Tr("外观主题", "Appearance"), Strings.Tr("跟随系统 / 浅色 / 深色", "Auto / Light / Dark"), 1),
             ("语言 中文 英文 language english", Strings.Tr("界面语言", "Language"), Strings.Tr("简体中文 / English 实时切换", "Switch UI language"), 1),
-            ("开机 自启 启动 startup login", Strings.Tr("开机自动启动", "Launch at Login"), Strings.Tr("登录 Windows 11 静默驻留托盘", "Start silently in tray"), 1),
+            ("开机 自启 启动 提示 通知 toast startup login", Strings.Tr("开机自动启动与操作轻提示", "Startup & Toast Notifications"), Strings.Tr("登录静默驻留托盘与右下角操作提示开关", "Silent tray startup & toast feedback toggle"), 1),
             ("保存 目录 路径 压缩 png pngquant oxipng", Strings.Tr("输出目录与智能无损压缩", "Output & Smart PNG Compression"), Strings.Tr("默认 Downloads 静默直存与双引擎压缩", "Silent save & pngquant/oxipng"), 2),
             ("录屏 录像 mp4 gif fps 系统音 麦克风 倒计时 record audio", Strings.Tr("屏幕录像与音频混音", "Screen Recording & Audio"), Strings.Tr("MP4/GIF、30/60 FPS、WASAPI 系统音与麦克风", "MP4/GIF, WASAPI loopback & mic"), 2),
             ("工具栏 槽位 隐藏 显示 预览 toolbar", Strings.Tr("悬浮工具栏定制与预览", "Floating Toolbar Customization"), Strings.Tr("自由开关 18 个工具栏按钮并实时预览", "Toggle toolbar buttons with live preview"), 3),
             ("快捷键 热键 alt ctrl f3 hotkey shortcut", Strings.Tr("全局快捷键设置", "Global Shortcuts"), Strings.Tr("自定义截图、长截图、录屏、OCR 与贴图热键", "Customize all global hotkeys"), 4),
             ("标注 线宽 圆角 字号 模糊 颜色 annotation stroke blur color", Strings.Tr("默认标注样式与常用色板", "Annotation Defaults & Swatches"), Strings.Tr("线宽、圆角、字号、模糊半径与 5 色板", "Stroke, corner radius, font & swatches"), 5),
-            ("ocr 识字 翻译 划词 二维码 translate", Strings.Tr("离线 OCR 与翻译引擎", "Offline OCR & Translation"), Strings.Tr("Windows.Media.Ocr 多语种与零 Key 翻译", "On-device OCR & free translation"), 6)
+            ("ocr 识字 翻译 划词 二维码 隐私 回退 本地 ollama translate privacy fallback", Strings.Tr("离线 OCR 与翻译引擎", "Offline OCR & Translation"), Strings.Tr("Windows.Media.Ocr 多语种、翻译隐私告知与本地离线模型", "On-device OCR, translation disclosure & local model"), 6)
         ];
 
         var matches = index.Where(x =>
@@ -661,6 +662,7 @@ public sealed class SettingsWindow : Window
             MagpieUiKit.CreateSettingRow(theme, Strings.Tr("操作轻提示", "Toast Notifications"), MagpieUiKit.CreateToggleSwitch(theme, _config.ShowToastNotifications, v =>
             {
                 _config.ShowToastNotifications = v;
+                if (!v) ToastNotificationWindow.DismissActive();
                 SaveAndNotify();
             }), Strings.Tr("复制、静默保存与精压完成后在右下角轻量提示体积变化", "Show compact compression & save status toast")),
             MagpieUiKit.CreateSettingRow(theme, Strings.Tr("自动检查更新", "Auto-Check Updates"), MagpieUiKit.CreateToggleSwitch(theme, _config.AutoCheckUpdates, v =>
@@ -1064,23 +1066,71 @@ public sealed class SettingsWindow : Window
             (OcrLanguageOption.Korean, "한국어")
         ], _config.OcrLanguage, v => { _config.OcrLanguage = v; SaveAndNotify(); });
 
+        var flowDesc = new TextBlock
+        {
+            Text = TranslationPrivacyPolicy.DescribeActiveDataFlow(_config),
+            Foreground = theme.InkSecondary,
+            FontFamily = MagpieTheme.UiFont,
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(18, 10, 18, 10)
+        };
+
         var provSeg = MagpieUiKit.CreateSegmentedControl(theme,
         [
-            (TranslationProvider.AutoFree, Strings.Tr("智能免费", "Auto Free")),
-            (TranslationProvider.BingFree, "Edge"),
+            (TranslationProvider.AutoFree, Strings.Tr("自动在线", "Auto Online")),
+            (TranslationProvider.BingFree, "Microsoft"),
             (TranslationProvider.GoogleFree, "Google"),
-            (TranslationProvider.LocalOpenAICompatible, Strings.Tr("本地模型", "Local"))
-        ], _config.TranslationProvider, v => { _config.TranslationProvider = v; SaveAndNotify(); });
+            (TranslationProvider.LocalOpenAICompatible, Strings.Tr("本地离线", "Local Offline"))
+        ], _config.TranslationProvider, v =>
+        {
+            _config.TranslationProvider = v;
+            flowDesc.Text = TranslationPrivacyPolicy.DescribeActiveDataFlow(_config);
+            SaveAndNotify(rebuildUi: true);
+        });
+
+        var endpointBox = MagpieUiKit.CreateStyledTextBox(theme, _config.LocalTranslateEndpoint, multiline: false, readOnly: false);
+        endpointBox.Width = 280;
+        endpointBox.LostFocus += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(endpointBox.Text))
+            {
+                _config.LocalTranslateEndpoint = endpointBox.Text.Trim();
+                flowDesc.Text = TranslationPrivacyPolicy.DescribeActiveDataFlow(_config);
+                SaveAndNotify();
+            }
+        };
+
+        var modelBox = MagpieUiKit.CreateStyledTextBox(theme, _config.LocalTranslateModel, multiline: false, readOnly: false);
+        modelBox.Width = 160;
+        modelBox.LostFocus += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(modelBox.Text))
+            {
+                _config.LocalTranslateModel = modelBox.Text.Trim();
+                SaveAndNotify();
+            }
+        };
 
         var installed = string.Join(", ", WindowsOcrService.GetAvailableLanguageTags());
+        var maxDim = WindowsOcrService.GetMaxSupportedImageDimension();
         var sp = new StackPanel();
         sp.Children.Add(MagpieUiKit.CreateCard(theme, 12,
             MagpieUiKit.CreateSectionGroupRow(theme, Strings.Tr("端侧离线 OCR", "On-Device Offline OCR")),
-            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("默认识别语言", "OCR Language"), ocrSeg, Strings.Tr($"本机 Windows.Media.Ocr 已安装：{installed}", $"Installed: {installed}")),
+            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("默认识别语言", "OCR Language"), ocrSeg, Strings.Tr($"Windows.Media.Ocr 已安装：{installed}（单块上限 {maxDim}px，超限自动分块拼接）", $"Installed: {installed} (max tile {maxDim}px, auto-tiled for longshots)")),
             MagpieUiKit.CreateSettingRow(theme, Strings.Tr("智能合并段落软换行", "Smart Paragraph Merge"), MagpieUiKit.CreateToggleSwitch(theme, _config.OcrMergeParagraphLines, v => { _config.OcrMergeParagraphLines = v; SaveAndNotify(); }), Strings.Tr("自动区分段落空行、句末标点与中英文空格规则", "Merges wrapped lines while keeping paragraphs")),
-            MagpieUiKit.CreateSectionGroupRow(theme, Strings.Tr("翻译引擎", "Translation")),
-            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("默认翻译引擎（零费用免 Key）", "Translation Engine"), provSeg),
-            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("划词取词辅助", "Selection Translate"), MagpieUiKit.CreateToggleSwitch(theme, _config.ShowSelectionTranslateButton, v => { _config.ShowSelectionTranslateButton = v; SaveAndNotify(); }), Strings.Tr("基于 UI Automation 读取公开选区，不模拟复制或改写剪贴板", "Uses UI Automation without touching clipboard"))
+            MagpieUiKit.CreateSectionGroupRow(theme, Strings.Tr("翻译与数据隐私控制", "Translation & Privacy Controls")),
+            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("翻译服务提供方", "Translation Provider"), provSeg, Strings.Tr("首次使用在线翻译前会明确告知接收方并征询授权", "Prompts for explicit recipient consent before first online translation")),
+            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("允许在线失败时跨服务商回退", "Allow Cross-Vendor Fallback"), MagpieUiKit.CreateToggleSwitch(theme, _config.AllowTranslationProviderFallback, v =>
+            {
+                _config.AllowTranslationProviderFallback = v;
+                flowDesc.Text = TranslationPrivacyPolicy.DescribeActiveDataFlow(_config);
+                SaveAndNotify();
+            }), Strings.Tr("开启后主在线服务商失败时才回退至另一在线服务商；本地离线模式永不外发回退", "Only falls back across online vendors when enabled; local mode never sends externally")),
+            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("本地离线翻译接口 (OpenAI/Ollama)", "Local Offline Endpoint"), endpointBox),
+            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("本地模型名称", "Local Model Name"), modelBox),
+            MagpieUiKit.CreateSettingRow(theme, Strings.Tr("划词取词悬浮翻译按钮", "Floating Selection Translate Pill"), MagpieUiKit.CreateToggleSwitch(theme, _config.ShowSelectionTranslateButton, v => { _config.ShowSelectionTranslateButton = v; SaveAndNotify(); }), Strings.Tr("划选文字后在光标旁显示「翻译」胶囊（UI Automation 公开选区，跳过密码框且不改剪贴板）", "Shows floating Translate pill on text selection via UI Automation; skips password fields")),
+            new Border { Background = theme.SubtleSurface, Child = flowDesc }
         ));
         return sp;
     }
